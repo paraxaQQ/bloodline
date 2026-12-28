@@ -9,9 +9,32 @@ pub fn normalize_input(input: &str) -> String {
         return s.to_string();
     }
     if looks_like_host(s) {
-        return format!("https://{s}");
+        let scheme = if is_local_host(s) { "http" } else { "https" };
+        return format!("{scheme}://{s}");
     }
     format!("{SEARCH_PREFIX}{}", percent_encode(s))
+}
+
+fn is_local_host(s: &str) -> bool {
+    let authority = s.split(['/', '?', '#']).next().unwrap_or("");
+    let host = match authority.rsplit_once(':') {
+        Some((h, port)) if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => h,
+        _ => authority,
+    };
+    if host == "localhost" || host.ends_with(".localhost") {
+        return true;
+    }
+    if host.starts_with('[') && host.ends_with(']') {
+        return true;
+    }
+    if !host.contains('.') && authority.len() > host.len() + 1 {
+        return true;
+    }
+    let parts: Vec<&str> = host.split('.').collect();
+    parts.len() == 4
+        && parts
+            .iter()
+            .all(|p| !p.is_empty() && p.len() <= 3 && p.chars().all(|c| c.is_ascii_digit()))
 }
 
 fn has_scheme(s: &str) -> bool {
@@ -33,10 +56,17 @@ fn looks_like_host(s: &str) -> bool {
         Some((h, port)) if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => h,
         _ => authority,
     };
-    if host == "localhost" || host.starts_with("localhost:") {
+    if host == "localhost" || host.ends_with(".localhost") {
         return true;
     }
-    host.contains('.') && !host.starts_with('.') && !host.ends_with('.')
+    if host.starts_with('[') && host.ends_with(']') {
+        return true;
+    }
+    if host.contains('.') && !host.starts_with('.') && !host.ends_with('.') {
+        return true;
+    }
+    // bare host with an explicit port, such as an intranet name or dev server
+    matches!(authority.rsplit_once(':'), Some((h, port)) if !h.is_empty() && !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()))
 }
 
 fn percent_encode(s: &str) -> String {
@@ -79,7 +109,22 @@ mod tests {
         );
         assert_eq!(
             normalize_input("localhost:3000/x"),
-            "https://localhost:3000/x"
+            "http://localhost:3000/x"
+        );
+        assert_eq!(
+            normalize_input("127.0.0.1:8765/token"),
+            "http://127.0.0.1:8765/token"
+        );
+        assert_eq!(normalize_input("localhost"), "http://localhost");
+        assert_eq!(normalize_input("[::1]:8765/x"), "http://[::1]:8765/x");
+        assert_eq!(
+            normalize_input("app.localhost:3000"),
+            "http://app.localhost:3000"
+        );
+        assert_eq!(normalize_input("intranet:8080"), "http://intranet:8080");
+        assert_eq!(
+            normalize_input("https://localhost:3000"),
+            "https://localhost:3000"
         );
     }
 

@@ -10,7 +10,7 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::cdp::{Cmd, Event as CdpEvent, TabId};
 use crate::nav::normalize_input;
-use crate::store::Store;
+use crate::store::{SessionState, SessionTab, Store};
 
 const LINE_PX: f32 = 53.0;
 const TAB_LABEL_CHARS: usize = 22;
@@ -46,6 +46,20 @@ struct Tab {
     zoom: f32,
     hist_index: i64,
     hist_len: i64,
+    loading: bool,
+    load_error: Option<String>,
+}
+
+struct DialogState {
+    kind: String,
+    message: String,
+    input: String,
+    focus_init: bool,
+}
+
+struct ClosedTab {
+    url: String,
+    zoom: f32,
 }
 
 pub struct App {
@@ -76,6 +90,12 @@ pub struct App {
     find: FindState,
     next_eval_tag: u64,
     copy_tag: Option<u64>,
+    dialog: Option<DialogState>,
+    closed: Vec<ClosedTab>,
+    reopen_zoom: Option<f32>,
+    restore_zooms: Vec<f32>,
+    restore_active: Option<usize>,
+    restore_remaining: usize,
 }
 
 impl App {
@@ -120,6 +140,12 @@ impl App {
             },
             next_eval_tag: 1,
             copy_tag: None,
+            dialog: None,
+            closed: Vec::new(),
+            reopen_zoom: None,
+            restore_zooms: Vec::new(),
+            restore_active: None,
+            restore_remaining: 0,
         }
     }
 
@@ -199,9 +225,46 @@ impl App {
     }
 
     fn close_tab(&mut self, id: &str) {
+        if let Some(t) = self.tabs.iter().find(|t| t.id == id)
+            && is_http_url(&t.url)
+        {
+            self.closed.push(ClosedTab {
+                url: t.url.clone(),
+                zoom: t.zoom,
+            });
+            if self.closed.len() > 20 {
+                self.closed.remove(0);
+            }
+        }
         self.send(Cmd::CloseTab {
             tab: id.to_string(),
         });
+    }
+
+    fn reopen_closed_tab(&mut self, ctx: &egui::Context) {
+        if !self.connected {
+            return;
+        }
+        if let Some(closed) = self.closed.pop() {
+            self.reopen_zoom = Some(closed.zoom);
+            self.new_tab(ctx, closed.url, false);
+        }
+    }
+
+    fn maybe_finish_initial_restore(&mut self, ctx: &egui::Context, force: bool) {
+        if !self.restoring || (!force && self.restore_remaining > 0) {
+            return;
+        }
+        self.restoring = false;
+        self.restore_deadline = None;
+        self.restore_remaining = 0;
+        let active = self.restore_active.take();
+        if let Some(i) = active
+            && i > 0
+            && let Some(id) = self.tabs.get(i).map(|t| t.id.clone())
+        {
+            self.activate_tab(ctx, &id, true);
+        }
     }
 
     fn navigate_input(&mut self, ctx: &egui::Context, input: &str) {
@@ -212,6 +275,9 @@ impl App {
         self.omnibox = url.clone();
         match self.active.clone() {
             Some(tab) => {
+                if let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab) {
+                    t.load_error = None;
+                }
                 self.send(Cmd::Navigate { tab, url });
                 ctx.memory_mut(|m| m.request_focus(self.page_id));
             }
@@ -235,7 +301,19 @@ impl App {
 
     fn reload_active(&mut self) {
         if let Some(tab) = self.active.clone() {
+            if let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab) {
+                t.load_error = None;
+            }
             self.send(Cmd::Reload { tab });
+        }
+    }
+
+    fn stop_active(&mut self) {
+        if let Some(tab) = self.active.clone() {
+            if let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab) {
+                t.loading = false;
+            }
+            self.send(Cmd::StopLoading { tab });
         }
     }
 
@@ -273,9 +351,13 @@ impl App {
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        if self.dialog.is_some() {
+            return;
+        }
         let find_open = self.find.open;
         let (
             ctrl_l,
+            ctrl_shift_t,
             ctrl_t,
             ctrl_w,
             ctrl_r,
@@ -294,6 +376,7 @@ impl App {
         ) = ctx.input_mut(|i| {
             (
                 i.consume_key(Modifiers::CTRL, Key::L),
+                i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::T),
                 i.consume_key(Modifiers::CTRL, Key::T),
                 i.consume_key(Modifiers::CTRL, Key::W),
                 i.consume_key(Modifiers::CTRL, Key::R),
@@ -324,6 +407,9 @@ impl App {
         }
         if esc_find {
             self.close_find(ctx);
+        }
+        if ctrl_shift_t {
+            self.reopen_closed_tab(ctx);
         }
         if online && ctrl_t {
             self.new_tab(ctx, "about:blank".to_string(), true);
@@ -384,6 +470,10 @@ impl App {
                         self.buttons = 0;
                         self.copy_tag = None;
                         self.find.tag = None;
+                        self.dialog = None;
+                        for t in &mut self.tabs {
+                            t.loading = false;
+                        }
                     }
                     self.status = s;
                 }
@@ -397,6 +487,15 @@ impl App {
                         continue;
                     }
                     let blank = url.is_empty() || url == "about:blank";
+                    let mut zoom = 1.0;
+                    if self.restoring
+                        && let Some(z) = self.restore_zooms.get(self.tabs.len())
+                    {
+                        zoom = *z;
+                    }
+                    if let Some(z) = self.reopen_zoom.take() {
+                        zoom = z;
+                    }
                     self.tabs.push(Tab {
                         id: id.clone(),
                         title,
@@ -404,9 +503,11 @@ impl App {
                         tex: None,
                         css_w: 0.0,
                         css_h: 0.0,
-                        zoom: 1.0,
+                        zoom,
                         hist_index: 0,
                         hist_len: 0,
+                        loading: false,
+                        load_error: None,
                     });
                     let user_new = self.pending_activate;
                     if user_new {
@@ -428,6 +529,10 @@ impl App {
                         self.pending_focus_omnibox = false;
                         self.activate_tab(ctx, &id, !focus_omnibox);
                     }
+                    if self.restoring && !user_new {
+                        self.restore_remaining = self.restore_remaining.saturating_sub(1);
+                        self.maybe_finish_initial_restore(ctx, false);
+                    }
                 }
                 CdpEvent::TabsRestored { tabs, active } => {
                     let prior_zooms: Vec<f32> = self.tabs.iter().map(|t| t.zoom).collect();
@@ -444,8 +549,13 @@ impl App {
                             zoom: prior_zooms.get(i).copied().unwrap_or(1.0),
                             hist_index: 0,
                             hist_len: 0,
+                            loading: false,
+                            load_error: None,
                         })
                         .collect();
+                    self.dialog = None;
+                    self.restoring = false;
+                    self.restore_deadline = None;
                     self.tabs = restored;
                     self.active = active
                         .filter(|id| self.tabs.iter().any(|t| &t.id == id))
@@ -462,10 +572,17 @@ impl App {
                     }
                 }
                 CdpEvent::TargetUpdated { id, url, title } => {
-                    if let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) {
-                        t.url = url.clone();
-                        t.title = title.clone();
+                    let placeholder = (url.is_empty() || url == "about:blank")
+                        && (title.is_empty() || title == "about:blank");
+                    let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) else {
+                        continue;
+                    };
+                    if placeholder && t.load_error.is_some() {
+                        continue;
                     }
+                    t.url = url.clone();
+                    t.title = title.clone();
+                    t.load_error = None;
                     self.store.record(&url, &title);
                     self.store.flush();
                     if self.active.as_deref() == Some(id.as_str())
@@ -593,6 +710,40 @@ impl App {
                         t.hist_len = len;
                     }
                 }
+                CdpEvent::NavigateFailed { id, url, error } => {
+                    if let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) {
+                        t.url = url.clone();
+                        t.title.clear();
+                        t.tex = None;
+                        t.loading = false;
+                        t.load_error = Some(error);
+                    }
+                    if self.active.as_deref() == Some(id.as_str())
+                        && !ctx.memory(|m| m.has_focus(self.omnibox_id))
+                    {
+                        self.omnibox = url;
+                    }
+                }
+                CdpEvent::Loading { id, loading } => {
+                    if let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) {
+                        t.loading = loading;
+                    }
+                }
+                CdpEvent::DialogOpened {
+                    kind,
+                    message,
+                    default_prompt,
+                } => {
+                    self.dialog = Some(DialogState {
+                        kind,
+                        message,
+                        input: default_prompt,
+                        focus_init: false,
+                    });
+                }
+                CdpEvent::DialogClosed => {
+                    self.dialog = None;
+                }
                 CdpEvent::Error(msg) => {
                     self.last_error = Some(msg);
                 }
@@ -601,7 +752,7 @@ impl App {
     }
 
     fn handle_page_input(&mut self, ctx: &egui::Context, rect: Rect) {
-        if !self.connected {
+        if !self.connected || self.dialog.is_some() {
             return;
         }
         let Some(tab_id) = self.active.clone() else {
@@ -805,22 +956,28 @@ impl eframe::App for App {
         if self.connected && !self.requested_initial {
             self.requested_initial = true;
             if self.initial_url.is_none() {
-                let urls: Vec<String> = self
-                    .store
-                    .session
-                    .iter()
-                    .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
-                    .cloned()
-                    .collect();
-                if !urls.is_empty() {
-                    let mut rest = urls.iter();
-                    let first = rest.next().cloned().unwrap_or_default();
-                    if let Some(blank) = self
+                let mut saved: Vec<SessionTab> = Vec::new();
+                let mut active: Option<usize> = None;
+                for (i, t) in self.store.session.tabs.iter().enumerate() {
+                    if is_http_url(&t.url) {
+                        if self.store.session.active == Some(i) {
+                            active = Some(saved.len());
+                        }
+                        saved.push(t.clone());
+                    }
+                }
+                if !saved.is_empty() {
+                    let first = saved[0].url.clone();
+                    let blank = self
                         .tabs
                         .iter()
                         .find(|t| t.url == "about:blank" || t.url.is_empty())
-                    {
-                        let id = blank.id.clone();
+                        .map(|t| t.id.clone());
+                    let had_blank = blank.is_some();
+                    if let Some(id) = blank {
+                        if let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) {
+                            t.zoom = saved[0].zoom;
+                        }
                         self.activate_tab(ctx, &id, true);
                         self.send(Cmd::Navigate {
                             tab: id,
@@ -829,17 +986,26 @@ impl eframe::App for App {
                     } else {
                         self.send(Cmd::NewTab { url: first });
                     }
-                    for url in rest {
-                        self.send(Cmd::NewTab { url: url.clone() });
+                    for t in saved.iter().skip(1) {
+                        self.send(Cmd::NewTab { url: t.url.clone() });
                     }
                     self.restoring = true;
-                    self.restore_deadline = Some(Instant::now() + Duration::from_millis(1500));
+                    self.restore_zooms = saved.iter().map(|t| t.zoom).collect();
+                    self.restore_active = active;
+                    self.restore_remaining = if had_blank {
+                        saved.len().saturating_sub(1)
+                    } else {
+                        saved.len()
+                    };
+                    self.restore_deadline = Some(Instant::now() + Duration::from_millis(2500));
+                    if self.restore_remaining == 0 {
+                        self.maybe_finish_initial_restore(ctx, false);
+                    }
                 }
             }
         }
         if self.restoring && self.restore_deadline.is_some_and(|d| Instant::now() >= d) {
-            self.restoring = false;
-            self.restore_deadline = None;
+            self.maybe_finish_initial_restore(ctx, true);
         }
 
         self.handle_shortcuts(ctx);
@@ -863,6 +1029,7 @@ impl eframe::App for App {
             .map(|t| (t.hist_index > 0, t.hist_index + 1 < t.hist_len))
             .unwrap_or((false, false));
         let active_url = self.active_tab().map(|t| t.url.clone());
+        let active_loading = self.active_tab().is_some_and(|t| t.loading);
         let can_bookmark = active_url.as_deref().is_some_and(is_http_url);
         let is_bookmarked = active_url
             .as_deref()
@@ -874,6 +1041,7 @@ impl eframe::App for App {
         let mut want_back = false;
         let mut want_forward = false;
         let mut want_reload = false;
+        let mut want_stop = false;
         let mut want_toggle_panel = false;
         let mut want_toggle_bookmark = false;
         let mut navigate_input: Option<String> = None;
@@ -909,11 +1077,19 @@ impl eframe::App for App {
                 {
                     want_forward = true;
                 }
+                let stop_or_reload = if active_loading { "stop" } else { "reload" };
                 if ui
-                    .add_enabled(active_id.is_some(), egui::Button::new("reload"))
+                    .add_enabled(
+                        active_id.is_some(),
+                        egui::Button::new(stop_or_reload).selected(active_loading),
+                    )
                     .clicked()
                 {
-                    want_reload = true;
+                    if active_loading {
+                        want_stop = true;
+                    } else {
+                        want_reload = true;
+                    }
                 }
                 if ui.selectable_label(show_side_panel, "history").clicked() {
                     want_toggle_panel = true;
@@ -965,6 +1141,9 @@ impl eframe::App for App {
         }
         if let Some(label) = self.active_tab().and_then(|t| zoom_label(t.zoom)) {
             status_line = format!("{status_line} | {label}");
+        }
+        if active_loading && self.connected {
+            status_line = format!("{status_line} | loading");
         }
         let status_color = if self.connected {
             Color32::DARK_GRAY
@@ -1119,25 +1298,78 @@ impl eframe::App for App {
                 .as_ref()
                 .and_then(|id| self.tabs.iter().find(|t| &t.id == id))
             {
-                match &tab.tex {
-                    Some(tex) => {
-                        painter.image(
-                            tex.id(),
-                            rect,
-                            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-                            Color32::WHITE,
-                        );
-                    }
-                    None => {
-                        painter.text(
-                            rect.center(),
-                            egui::Align2::CENTER_CENTER,
-                            "loading",
-                            egui::FontId::proportional(14.0),
-                            Color32::GRAY,
-                        );
+                if let Some(err) = &tab.load_error {
+                    painter.rect_filled(rect, 0.0, Color32::from_rgb(250, 248, 245));
+                    painter.text(
+                        pos2(rect.center().x, rect.center().y - 34.0),
+                        egui::Align2::CENTER_CENTER,
+                        "This page could not be loaded",
+                        egui::FontId::proportional(20.0),
+                        Color32::from_rgb(35, 35, 35),
+                    );
+                    painter.text(
+                        pos2(rect.center().x, rect.center().y),
+                        egui::Align2::CENTER_CENTER,
+                        &tab.url,
+                        egui::FontId::proportional(14.0),
+                        Color32::from_rgb(60, 60, 60),
+                    );
+                    painter.text(
+                        pos2(rect.center().x, rect.center().y + 26.0),
+                        egui::Align2::CENTER_CENTER,
+                        err,
+                        egui::FontId::proportional(13.0),
+                        Color32::from_rgb(170, 45, 45),
+                    );
+                } else {
+                    match &tab.tex {
+                        Some(tex) => {
+                            painter.image(
+                                tex.id(),
+                                rect,
+                                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                                Color32::WHITE,
+                            );
+                        }
+                        None => {
+                            painter.text(
+                                rect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                if tab.loading {
+                                    "loading"
+                                } else if tab.url.is_empty() || tab.url == "about:blank" {
+                                    "new tab"
+                                } else {
+                                    "loading"
+                                },
+                                egui::FontId::proportional(14.0),
+                                Color32::GRAY,
+                            );
+                        }
                     }
                 }
+            }
+            if !self.connected {
+                painter.rect_filled(rect, 0.0, Color32::from_rgb(252, 250, 248));
+                let headline = if self.tabs.is_empty() {
+                    "connecting to the engine..."
+                } else {
+                    "connection lost, reconnecting..."
+                };
+                painter.text(
+                    pos2(rect.center().x, rect.center().y - 12.0),
+                    egui::Align2::CENTER_CENTER,
+                    headline,
+                    egui::FontId::proportional(19.0),
+                    Color32::from_rgb(150, 40, 40),
+                );
+                painter.text(
+                    pos2(rect.center().x, rect.center().y + 18.0),
+                    egui::Align2::CENTER_CENTER,
+                    &self.status,
+                    egui::FontId::proportional(12.0),
+                    Color32::from_rgb(90, 90, 90),
+                );
             }
             rect
         });
@@ -1191,6 +1423,91 @@ impl eframe::App for App {
             }
         }
 
+        if self.dialog.is_some() {
+            let (esc, enter) =
+                ctx.input(|i| (i.key_pressed(Key::Escape), i.key_pressed(Key::Enter)));
+            let mut action: Option<(bool, Option<String>)> = None;
+            let dialog = self.dialog.as_mut();
+            egui::Modal::new(egui::Id::unique("bloodline-dialog")).show(ctx, |ui| {
+                let Some(d) = dialog else { return };
+                ui.set_max_width(440.0);
+                let title = match d.kind.as_str() {
+                    "confirm" => "Confirm",
+                    "prompt" => "Prompt",
+                    "beforeunload" => "Leave site?",
+                    _ => "Alert",
+                };
+                ui.heading(title);
+                ui.add_space(8.0);
+                if d.kind == "beforeunload" {
+                    ui.label(if d.message.is_empty() {
+                        "Leave this page?".to_string()
+                    } else {
+                        d.message.clone()
+                    });
+                } else if !d.message.is_empty() {
+                    ui.label(&d.message);
+                }
+                ui.add_space(8.0);
+                if d.kind == "prompt" {
+                    let resp = ui
+                        .add(egui::TextEdit::singleline(&mut d.input).desired_width(f32::INFINITY));
+                    if !d.focus_init {
+                        resp.request_focus();
+                        d.focus_init = true;
+                    }
+                    ui.add_space(8.0);
+                }
+                ui.horizontal(|ui| match d.kind.as_str() {
+                    "alert" => {
+                        if ui.button("OK").clicked() {
+                            action = Some((true, None));
+                        }
+                    }
+                    "beforeunload" => {
+                        if ui.button("Leave").clicked() {
+                            action = Some((true, None));
+                        }
+                        if ui.button("Stay").clicked() {
+                            action = Some((false, None));
+                        }
+                    }
+                    "prompt" => {
+                        if ui.button("OK").clicked() {
+                            action = Some((true, Some(d.input.clone())));
+                        }
+                        if ui.button("Cancel").clicked() {
+                            action = Some((false, None));
+                        }
+                    }
+                    _ => {
+                        if ui.button("OK").clicked() {
+                            action = Some((true, None));
+                        }
+                        if ui.button("Cancel").clicked() {
+                            action = Some((false, None));
+                        }
+                    }
+                });
+            });
+            if action.is_none() && (enter || esc) {
+                action = match self.dialog.as_ref().map(|d| d.kind.as_str()) {
+                    Some("alert") => Some((true, None)),
+                    Some("prompt") if enter => {
+                        Some((true, self.dialog.as_ref().map(|d| d.input.clone())))
+                    }
+                    _ => Some((false, None)),
+                };
+            }
+            if let Some((accept, text)) = action {
+                self.send(Cmd::HandleDialog {
+                    accept,
+                    prompt_text: text,
+                });
+                self.dialog = None;
+            }
+        }
+
         if want_toggle_panel {
             self.show_side_panel = !self.show_side_panel;
         }
@@ -1221,8 +1538,13 @@ impl eframe::App for App {
         if want_reload {
             self.reload_active();
         }
+        if want_stop {
+            self.stop_active();
+        }
+        let mut submitted_omnibox = false;
         if let Some(input) = navigate_input {
             self.navigate_input(ctx, &input);
+            submitted_omnibox = true;
         }
 
         if self.connected && self.active.is_some() && rect.width() > 0.0 && rect.height() > 0.0 {
@@ -1239,16 +1561,27 @@ impl eframe::App for App {
             }
         }
 
-        self.handle_page_input(ctx, rect);
+        // the Enter that submits the omnibox is still in this frame's events; do not also send it to the page
+        if !submitted_omnibox {
+            self.handle_page_input(ctx, rect);
+        }
 
         if self.connected && self.requested_initial && !self.restoring && !self.tabs.is_empty() {
-            let urls: Vec<String> = self
-                .tabs
-                .iter()
-                .filter(|t| t.url.starts_with("http://") || t.url.starts_with("https://"))
-                .map(|t| t.url.clone())
-                .collect();
-            self.store.save_session(&urls);
+            let mut tabs = Vec::new();
+            let mut active = None;
+            for t in &self.tabs {
+                if is_http_url(&t.url) {
+                    if self.active.as_deref() == Some(t.id.as_str()) {
+                        active = Some(tabs.len());
+                    }
+                    tabs.push(SessionTab {
+                        url: t.url.clone(),
+                        title: t.title.clone(),
+                        zoom: t.zoom,
+                    });
+                }
+            }
+            self.store.save_session(&SessionState { tabs, active });
         }
 
         let title = self

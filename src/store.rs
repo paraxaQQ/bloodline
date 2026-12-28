@@ -21,10 +21,23 @@ pub struct Bookmark {
     pub added_ms: u64,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct SessionTab {
+    pub url: String,
+    pub title: String,
+    pub zoom: f32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SessionState {
+    pub tabs: Vec<SessionTab>,
+    pub active: Option<usize>,
+}
+
 pub struct Store {
     dir: PathBuf,
     pub history: Vec<HistoryEntry>,
-    pub session: Vec<String>,
+    pub session: SessionState,
     pub bookmarks: Vec<Bookmark>,
     history_dirty: bool,
     bookmarks_dirty: bool,
@@ -36,7 +49,7 @@ impl Store {
             eprintln!("bloodline: cannot create data dir {}: {e}", dir.display());
         }
         let history = load_history(&dir.join("history.json"));
-        let session = load_urls(&dir.join("session.json"));
+        let session = load_session(&dir.join("session.json"));
         let bookmarks = load_bookmarks(&dir.join("bookmarks.json"));
         Self {
             dir,
@@ -134,14 +147,19 @@ impl Store {
         true
     }
 
-    pub fn save_session(&mut self, urls: &[String]) {
-        if self.session == urls {
+    pub fn save_session(&mut self, state: &SessionState) {
+        if self.session == *state {
             return;
         }
-        self.session = urls.to_vec();
+        self.session = state.clone();
+        let tabs: Vec<Value> = state
+            .tabs
+            .iter()
+            .map(|t| json!({ "url": t.url, "title": t.title, "zoom": t.zoom }))
+            .collect();
         write_json(
             &self.dir.join("session.json"),
-            &json!({ "version": 1, "urls": urls }),
+            &json!({ "version": 2, "tabs": tabs, "active": state.active }),
         );
     }
 }
@@ -192,32 +210,64 @@ fn load_history(path: &Path) -> Vec<HistoryEntry> {
     out
 }
 
-fn load_urls(path: &Path) -> Vec<String> {
+fn load_session(path: &Path) -> SessionState {
     let text = match fs::read_to_string(path) {
         Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return SessionState::default(),
         Err(e) => {
             eprintln!("bloodline: cannot read {}: {e}", path.display());
-            return Vec::new();
+            return SessionState::default();
         }
     };
-    match serde_json::from_str::<Value>(&text) {
-        Ok(v) => v["urls"]
-            .as_array()
-            .map(|a| {
-                a.iter()
-                    .filter_map(|x| x.as_str().map(str::to_string))
-                    .collect()
-            })
-            .unwrap_or_default(),
+    let value: Value = match serde_json::from_str(&text) {
+        Ok(v) => v,
         Err(e) => {
             eprintln!(
                 "bloodline: {} is corrupt ({e}); ignoring saved session",
                 path.display()
             );
-            Vec::new()
+            let _ = fs::rename(path, path.with_extension("json.bak"));
+            return SessionState::default();
         }
+    };
+    if let Some(items) = value["tabs"].as_array() {
+        let mut tabs = Vec::new();
+        for item in items {
+            let Some(url) = item["url"].as_str() else {
+                continue;
+            };
+            let zoom = item["zoom"]
+                .as_f64()
+                .map(|z| z as f32)
+                .filter(|z| z.is_finite() && *z >= 0.25 && *z <= 5.0)
+                .unwrap_or(1.0);
+            tabs.push(SessionTab {
+                url: url.to_string(),
+                title: item["title"].as_str().unwrap_or("").to_string(),
+                zoom,
+            });
+        }
+        let active = value["active"]
+            .as_u64()
+            .map(|i| i as usize)
+            .filter(|i| *i < tabs.len());
+        return SessionState { tabs, active };
     }
+    // version 1 stored a plain url list with no title, zoom or active tab
+    let tabs = value["urls"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str())
+                .map(|url| SessionTab {
+                    url: url.to_string(),
+                    title: String::new(),
+                    zoom: 1.0,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    SessionState { tabs, active: None }
 }
 
 fn load_bookmarks(path: &Path) -> Vec<Bookmark> {
@@ -294,7 +344,7 @@ fn write_json(path: &Path, value: &Value) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Bookmark, Store};
+    use super::{Bookmark, SessionState, SessionTab, Store};
     use std::fs;
     use std::path::PathBuf;
 
@@ -337,18 +387,85 @@ mod tests {
     }
 
     #[test]
-    fn session_round_trips() {
+    fn session_round_trips_with_active_tab_and_zoom() {
         let dir = temp_dir("session");
         let mut store = Store::open(dir.clone());
-        store.save_session(&[
-            "https://a.example/".to_string(),
-            "https://b.example/".to_string(),
-        ]);
+        let state = SessionState {
+            tabs: vec![
+                SessionTab {
+                    url: "https://a.example/".to_string(),
+                    title: "A".to_string(),
+                    zoom: 1.0,
+                },
+                SessionTab {
+                    url: "https://b.example/".to_string(),
+                    title: "B".to_string(),
+                    zoom: 1.25,
+                },
+            ],
+            active: Some(1),
+        };
+        store.save_session(&state);
         let reloaded = Store::open(dir.clone());
+        assert_eq!(reloaded.session, state);
+        let saved: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(dir.join("session.json")).unwrap()).unwrap();
+        assert_eq!(saved["version"], 2);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn session_reads_version_1_url_list() {
+        let dir = temp_dir("session-v1");
+        fs::write(
+            dir.join("session.json"),
+            r#"{"version":1,"urls":["https://a.example/","https://b.example/"]}"#,
+        )
+        .unwrap();
+        let store = Store::open(dir.clone());
         assert_eq!(
-            reloaded.session,
-            vec!["https://a.example/", "https://b.example/"]
+            store.session,
+            SessionState {
+                tabs: vec![
+                    super::SessionTab {
+                        url: "https://a.example/".to_string(),
+                        title: String::new(),
+                        zoom: 1.0,
+                    },
+                    super::SessionTab {
+                        url: "https://b.example/".to_string(),
+                        title: String::new(),
+                        zoom: 1.0,
+                    },
+                ],
+                active: None,
+            }
         );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn session_ignores_bad_zoom_and_out_of_range_active() {
+        let dir = temp_dir("session-badfields");
+        fs::write(
+            dir.join("session.json"),
+            r#"{"version":2,"tabs":[{"url":"https://a.example/","title":"A","zoom":-3}],"active":4}"#,
+        )
+        .unwrap();
+        let store = Store::open(dir.clone());
+        assert_eq!(store.session.tabs.len(), 1);
+        assert_eq!(store.session.tabs[0].zoom, 1.0);
+        assert_eq!(store.session.active, None);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn corrupt_session_is_moved_aside() {
+        let dir = temp_dir("session-corrupt");
+        fs::write(dir.join("session.json"), "{not json").unwrap();
+        let store = Store::open(dir.clone());
+        assert!(store.session.tabs.is_empty());
+        assert!(dir.join("session.json.bak").exists());
         fs::remove_dir_all(dir).unwrap();
     }
 

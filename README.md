@@ -4,17 +4,21 @@ a lightweight desktop browser shell in rust around [blood-browser](https://blood
 
 ## what works
 
-- window, tab strip, omnibox, back / forward / reload; popups and target=_blank open as tabs
+- window, tab strip, omnibox, back / forward / reload / stop; popups and target=_blank open as tabs
 - live viewport frames from `Page.startScreencast`, decoded off the ui thread
 - mouse, wheel, keyboard and text input forwarded through `Input.*`
+- loading state in the status bar and reload button turning into stop; a failed navigation shows an error page with the url and the engine error code instead of leaving the old page up, and reload retries it
+- page `alert`, `confirm` and `prompt` dialogs open a modal in the shell and return the answer to the page; leave-page prompts use the same modal if the engine sends one
+- omnibox: full urls pass through, bare hosts default to https, and localhost, ip literals and bare host:port names default to http; everything else searches
 - history log in `history.json` (data dir) with a side panel (history button or ctrl+h), click an entry to open it
 - downloads through `Browser.setDownloadBehavior`, listed in the side panel and the status bar
 - bookmarks in `bookmarks.json` with a toolbar toggle (ctrl+d) and the side panel, click an entry to open it
 - per-tab zoom (ctrl+= / ctrl+- / ctrl+0), shown in the status bar when not at 100%
 - ctrl+f find in page (enter next, shift+enter previous, esc closes), ctrl+c copies the selection, ctrl+v pastes text
-- session restore: open tabs come back on the next launch unless a url is passed on the command line
+- session restore in `session.json` (version 2: url, title, zoom and active tab per entry; version 1 url lists are still read): open tabs come back in order with the active tab and its zoom on the next launch unless a url is passed on the command line
+- when the connection drops, the page area shows an offline overlay until the same tabs are restored
 - connection settings in `settings.json` (`--save-settings`): after a first run with `--tunnel "..."` plus `--save-settings`, later launches need no connection flags and reuse the saved tunnel or endpoint; a dropped connection is retried and the same tabs resume, and only a tunnel or engine the shell started itself is stopped on exit
-- other shortcuts: ctrl+l, ctrl+t, ctrl+w, ctrl+r, ctrl+tab, alt+left/right, ctrl+d, ctrl+=, ctrl+-, ctrl+0
+- other shortcuts: ctrl+l, ctrl+t, ctrl+w, ctrl+shift+t (reopen the last closed tab url), ctrl+r, ctrl+tab, alt+left/right, ctrl+d, ctrl+=, ctrl+-, ctrl+0
 - cookies and localStorage persist through the engine's `--user-data-dir`
 
 shell-owned files live in the data dir (`--data-dir`, default `%LOCALAPPDATA%\bloodline` or `~/.local/share/bloodline`): `history.json`, `bookmarks.json`, `session.json`, `settings.json`. downloads go to `--download-dir` as the engine sees that path (wsl needs a linux path like `/mnt/c/Users/you/Downloads`).
@@ -45,6 +49,14 @@ target\release\bloodline.exe --engine "wsl.exe --exec /home/you/.local/bin/blood
 - click that repaints the body background: 61.6 ms
 - idle: 0 frames in 2 s
 
+## checks
+
+- `cargo test` runs the shell unit tests.
+- `node tools/fixture-site.mjs [port]` serves the local fixture site on 127.0.0.1 (static pages, js app, forms, redirect, token page that changes on every load, long page, dialogs, popup, slow page, download, cut-off response).
+- `node tools/browse-check.mjs [host:port] [fixture-base-url]` drives a throwaway engine over CDP through the browsing matrix: static, redirect, history, js input, get and post forms, alert/confirm/prompt, failed navigation, stop loading, https, popup, tabs, download, scroll and selection. run it against a throwaway engine, never the engine a live shell instance is using.
+
 ## limits
 
-downloads are listed for the current session only. no media, extensions, IME composition or sandbox yet; those are engine-level or later work. after a connection drop or engine restart, tabs are restored by URL and order with the active tab and zoom, not by page state: scroll, form input, page JavaScript state and back/forward history inside each tab are lost. only the direct owned tunnel or engine process is stopped on exit.
+downloads are listed for the current session only. file inputs and uploads are not handled by the shell. no media, extensions, IME composition or sandbox yet; those are engine-level or later work. after a connection drop or engine restart, tabs are restored by URL and order with the active tab and zoom, not by page state: scroll, form input, page JavaScript state and back/forward history inside each tab are lost. only the direct owned tunnel or engine process is stopped on exit. reopening a closed tab with ctrl+shift+t only reopens its url.
+
+engine behaviors the shell works around or reports: a failed navigation returns `errorText` and leaves the previous page in place (the shell shows its own error page), new page targets are first announced with an empty url before `targetInfoChanged` fills it in, a title set during initial page load can lag until the next title change, stopping a load leaves the partial document in place, and a leave-page prompt was not observed for `beforeunload` in the matrix.

@@ -75,6 +75,21 @@ pub enum Event {
         value: Value,
         error: Option<String>,
     },
+    NavigateFailed {
+        id: TabId,
+        url: String,
+        error: String,
+    },
+    Loading {
+        id: TabId,
+        loading: bool,
+    },
+    DialogOpened {
+        kind: String,
+        message: String,
+        default_prompt: String,
+    },
+    DialogClosed,
     Error(String),
 }
 
@@ -101,6 +116,13 @@ pub enum Cmd {
     },
     Reload {
         tab: TabId,
+    },
+    StopLoading {
+        tab: TabId,
+    },
+    HandleDialog {
+        accept: bool,
+        prompt_text: Option<String>,
     },
     Resize {
         width: u32,
@@ -138,6 +160,9 @@ struct Tab {
     url: String,
     session: Option<String>,
     casting: bool,
+    main_frame: Option<String>,
+    restore_pending: bool,
+    nav_failed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -181,6 +206,10 @@ enum Pending {
     Eval {
         tag: u64,
     },
+    Navigate {
+        tab: TabId,
+        url: String,
+    },
 }
 
 struct Conn {
@@ -200,6 +229,7 @@ struct Conn {
     restoring: bool,
     restore: Option<Restore>,
     hidden: HashSet<TabId>,
+    dialog_session: Option<String>,
 }
 
 fn snapshot_tabs(
@@ -695,6 +725,7 @@ pub async fn run(
             restoring: saved.is_some(),
             restore: saved.clone().map(Restore::new),
             hidden: HashSet::new(),
+            dialog_session: None,
         };
         let reconnect = connected_once;
         conn.request(
@@ -872,12 +903,58 @@ impl Conn {
             }
             Cmd::Activate { tab } => self.activate(&tab),
             Cmd::Navigate { tab, url } => {
-                self.page_call(&tab, "Page.navigate", json!({ "url": url }))
+                if let Some(t) = self.tabs.get_mut(&tab) {
+                    t.restore_pending = false;
+                    t.nav_failed = false;
+                }
+                self.navigate(&tab, url);
             }
-            Cmd::Back { tab } => self.request_history(&tab, -1),
-            Cmd::Forward { tab } => self.request_history(&tab, 1),
+            Cmd::Back { tab } => {
+                if let Some(t) = self.tabs.get_mut(&tab) {
+                    t.restore_pending = false;
+                    t.nav_failed = false;
+                }
+                self.request_history(&tab, -1);
+            }
+            Cmd::Forward { tab } => {
+                if let Some(t) = self.tabs.get_mut(&tab) {
+                    t.restore_pending = false;
+                    t.nav_failed = false;
+                }
+                self.request_history(&tab, 1);
+            }
             Cmd::Reload { tab } => {
-                self.page_call(&tab, "Page.reload", json!({ "ignoreCache": false }))
+                let retry = self
+                    .tabs
+                    .get(&tab)
+                    .and_then(|t| t.nav_failed.then(|| t.url.clone()));
+                if let Some(t) = self.tabs.get_mut(&tab) {
+                    t.restore_pending = false;
+                    t.nav_failed = false;
+                }
+                match retry {
+                    // reloading a page that never loaded retries the url the user asked for
+                    Some(url) => self.navigate(&tab, url),
+                    None => self.page_call(&tab, "Page.reload", json!({ "ignoreCache": false })),
+                }
+            }
+            Cmd::StopLoading { tab } => self.page_call(&tab, "Page.stopLoading", json!({})),
+            Cmd::HandleDialog {
+                accept,
+                prompt_text,
+            } => {
+                if let Some(sid) = self.dialog_session.clone() {
+                    let mut params = json!({ "accept": accept });
+                    if let Some(text) = prompt_text {
+                        params["promptText"] = json!(text);
+                    }
+                    self.request(
+                        "Page.handleJavaScriptDialog",
+                        params,
+                        Some(&sid),
+                        Pending::None,
+                    );
+                }
             }
             Cmd::Resize {
                 width,
@@ -930,6 +1007,30 @@ impl Conn {
                 Some(&sid),
                 Pending::None,
             );
+        }
+    }
+
+    fn navigate(&mut self, tab: &str, url: String) {
+        match self.tabs.get(tab).and_then(|t| t.session.clone()) {
+            Some(sid) => {
+                self.request(
+                    "Page.navigate",
+                    json!({ "url": url }),
+                    Some(&sid),
+                    Pending::Navigate {
+                        tab: tab.to_string(),
+                        url,
+                    },
+                );
+            }
+            None => {
+                // ponytail: a navigate queued before attach reports no errorText; the page
+                // is blank at that point so the load either paints or shows loading
+                self.queued
+                    .entry(tab.to_string())
+                    .or_default()
+                    .push(("Page.navigate", json!({ "url": url })));
+            }
         }
     }
 
@@ -1036,8 +1137,24 @@ impl Conn {
                     self.on_target_destroyed(id);
                 }
             }
-            "Page.screencastFrame" | "Page.frameNavigated" | "Page.navigatedWithinDocument" => {
+            "Page.screencastFrame"
+            | "Page.frameNavigated"
+            | "Page.navigatedWithinDocument"
+            | "Page.frameStartedLoading"
+            | "Page.frameStoppedLoading" => {
                 self.on_page_event(method, sid, &params, frame_tx, ack_tx);
+            }
+            "Page.javascriptDialogOpening" => {
+                self.dialog_session = sid.map(str::to_string);
+                let _ = self.events.send(Event::DialogOpened {
+                    kind: params["type"].as_str().unwrap_or("alert").to_string(),
+                    message: params["message"].as_str().unwrap_or("").to_string(),
+                    default_prompt: params["defaultPrompt"].as_str().unwrap_or("").to_string(),
+                });
+            }
+            "Page.javascriptDialogClosed" => {
+                self.dialog_session = None;
+                let _ = self.events.send(Event::DialogClosed);
             }
             "Browser.downloadWillBegin" => {
                 let _ = self.events.send(Event::DownloadStarted {
@@ -1094,6 +1211,18 @@ impl Conn {
                         error: Some(format!("{method} failed: {msg}")),
                     });
                 }
+                Some(Pending::Navigate { tab, url }) => {
+                    if let Some(t) = self.tabs.get_mut(&tab) {
+                        t.url = url.clone();
+                        t.title.clear();
+                        t.nav_failed = true;
+                    }
+                    let _ = self.events.send(Event::NavigateFailed {
+                        id: tab,
+                        url,
+                        error: msg.to_string(),
+                    });
+                }
                 _ => {
                     let _ = self
                         .events
@@ -1117,6 +1246,20 @@ impl Conn {
                 self.on_startup(url.as_deref(), reconnect, &result)
             }
             Some(Pending::Eval { tag }) => self.on_eval(tag, &result),
+            Some(Pending::Navigate { tab, url }) => {
+                if let Some(err) = result["errorText"].as_str().filter(|s| !s.is_empty()) {
+                    if let Some(t) = self.tabs.get_mut(&tab) {
+                        t.url = url.clone();
+                        t.title.clear();
+                        t.nav_failed = true;
+                    }
+                    let _ = self.events.send(Event::NavigateFailed {
+                        id: tab,
+                        url,
+                        error: err.to_string(),
+                    });
+                }
+            }
             _ => {
                 if method == "Browser.getVersion" {
                     let rev = result["revision"].as_str().unwrap_or("unknown");
@@ -1200,7 +1343,7 @@ impl Conn {
                 let current = info["url"].as_str().unwrap_or("");
                 if let Some(url) = url {
                     if url != "about:blank" && !id.is_empty() && current != url {
-                        self.page_call(id, "Page.navigate", json!({ "url": url }));
+                        self.navigate(id, url.to_string());
                     }
                 }
             }
@@ -1249,6 +1392,9 @@ impl Conn {
                 url: url.clone(),
                 session: None,
                 casting: false,
+                main_frame: None,
+                restore_pending: url != "about:blank",
+                nav_failed: false,
             },
         );
         self.request(
@@ -1258,7 +1404,7 @@ impl Conn {
             Pending::Attach(id.clone()),
         );
         if url != "about:blank" {
-            self.page_call(&id, "Page.navigate", json!({ "url": url }));
+            self.navigate(&id, url);
         }
     }
 
@@ -1346,6 +1492,9 @@ impl Conn {
                 url: url.clone(),
                 session: None,
                 casting: false,
+                main_frame: None,
+                restore_pending: false,
+                nav_failed: false,
             },
         );
         let _ = self.events.send(Event::TargetCreated {
@@ -1372,9 +1521,20 @@ impl Conn {
         }
         let url = info["url"].as_str().unwrap_or("").to_string();
         let title = info["title"].as_str().unwrap_or("").to_string();
+        let placeholder = (url.is_empty() || url == "about:blank")
+            && (title.is_empty() || title == "about:blank");
         let Some(t) = self.tabs.get_mut(id) else {
             return;
         };
+        if placeholder && (t.restore_pending || t.nav_failed) {
+            // a restored tab's fresh target, or one whose first navigation failed, still reports
+            // about:blank; keep the url the user asked for until something really commits
+            return;
+        }
+        if !placeholder {
+            t.restore_pending = false;
+            t.nav_failed = false;
+        }
         t.url = url.clone();
         t.title = title.clone();
         if self.restoring && self.hidden.contains(id) {
@@ -1428,7 +1588,20 @@ impl Conn {
         }
         let queued = self.queued.remove(&tab).unwrap_or_default();
         for (method, params) in queued {
-            self.request(method, params, Some(&sid), Pending::None);
+            if method == "Page.navigate" {
+                let url = params["url"].as_str().unwrap_or("").to_string();
+                self.request(
+                    method,
+                    params,
+                    Some(&sid),
+                    Pending::Navigate {
+                        tab: tab.clone(),
+                        url,
+                    },
+                );
+            } else {
+                self.request(method, params, Some(&sid), Pending::None);
+            }
         }
         if self.restoring {
             self.hidden.remove(&tab);
@@ -1510,10 +1683,31 @@ impl Conn {
                     .and_then(Value::as_str)
                     .is_none_or(str::is_empty);
                 if main_frame {
+                    if let Some(id) = params["frame"]["id"].as_str()
+                        && let Some(t) = self.tabs.get_mut(&tab)
+                    {
+                        t.main_frame = Some(id.to_string());
+                    }
                     self.request_history(&tab, 0);
                 }
             }
             "Page.navigatedWithinDocument" => self.request_history(&tab, 0),
+            "Page.frameStartedLoading" | "Page.frameStoppedLoading" => {
+                let frame = params["frameId"].as_str().unwrap_or("");
+                let known = self.tabs.get(&tab).and_then(|t| t.main_frame.as_deref());
+                // before the first committed frame there is no main frame id to filter on; a failed
+                // navigation never commits one, so its stop event must still get through
+                let matches_main = match known {
+                    Some(main) => main == frame,
+                    None => true,
+                };
+                if matches_main {
+                    let _ = self.events.send(Event::Loading {
+                        id: tab,
+                        loading: method == "Page.frameStartedLoading",
+                    });
+                }
+            }
             _ => {}
         }
     }
@@ -1597,6 +1791,7 @@ mod tests {
             restoring: false,
             restore: None,
             hidden: HashSet::new(),
+            dialog_session: None,
         };
         (conn, out_rx, ev_rx)
     }
@@ -1903,5 +2098,396 @@ mod tests {
             sent.iter()
                 .any(|m| m.contains("Target.createTarget") && m.contains("https://start.test"))
         );
+    }
+
+    fn tab_with_session(url: &str, sid: &str) -> Tab {
+        Tab {
+            title: String::new(),
+            url: url.to_string(),
+            session: Some(sid.to_string()),
+            casting: false,
+            main_frame: None,
+            restore_pending: false,
+            nav_failed: false,
+        }
+    }
+
+    #[test]
+    fn navigate_error_text_emits_navigate_failed() {
+        let (mut conn, mut out_rx, ev_rx) = test_conn();
+        conn.tabs
+            .insert("t1".to_string(), tab_with_session("about:blank", "s1"));
+        conn.by_session.insert("s1".to_string(), "t1".to_string());
+        conn.navigate("t1", "http://bad.invalid/".to_string());
+        let sent = drain(&mut out_rx);
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].contains("Page.navigate") && sent[0].contains("http://bad.invalid/"));
+        conn.on_response(
+            1,
+            &json!({ "result": { "frameId": "f1", "errorText": "net::ERR_NAME_NOT_RESOLVED" } }),
+            &mut None,
+        );
+        match ev_rx.try_recv() {
+            Ok(Event::NavigateFailed { id, url, error }) => {
+                assert_eq!(id, "t1");
+                assert_eq!(url, "http://bad.invalid/");
+                assert_eq!(error, "net::ERR_NAME_NOT_RESOLVED");
+            }
+            other => panic!("expected NavigateFailed, got {other:?}"),
+        }
+
+        conn.navigate("t1", "http://bad.invalid/2".to_string());
+        drain(&mut out_rx);
+        conn.on_response(
+            2,
+            &json!({ "error": { "message": "navigating frame was detached" } }),
+            &mut None,
+        );
+        match ev_rx.try_recv() {
+            Ok(Event::NavigateFailed { id, url, error }) => {
+                assert_eq!(id, "t1");
+                assert_eq!(url, "http://bad.invalid/2");
+                assert_eq!(error, "navigating frame was detached");
+            }
+            other => panic!("expected NavigateFailed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn navigate_success_emits_no_failure() {
+        let (mut conn, mut out_rx, ev_rx) = test_conn();
+        conn.tabs
+            .insert("t1".to_string(), tab_with_session("about:blank", "s1"));
+        conn.by_session.insert("s1".to_string(), "t1".to_string());
+        conn.navigate("t1", "https://ok.test/".to_string());
+        drain(&mut out_rx);
+        conn.on_response(
+            1,
+            &json!({ "result": { "frameId": "f1", "loaderId": "l1" } }),
+            &mut None,
+        );
+        assert!(matches!(
+            ev_rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ));
+    }
+
+    #[test]
+    fn loading_events_are_filtered_to_the_main_frame() {
+        let (mut conn, _out_rx, ev_rx) = test_conn();
+        conn.tabs
+            .insert("t1".to_string(), tab_with_session("about:blank", "s1"));
+        conn.by_session.insert("s1".to_string(), "t1".to_string());
+        let (frame_tx, _frame_rx) = std::sync::mpsc::sync_channel(1);
+        let (ack_tx, _ack_rx) = unbounded_channel();
+        conn.on_page_event(
+            "Page.frameNavigated",
+            Some("s1"),
+            &json!({ "frame": { "id": "F1", "url": "https://a.test/" } }),
+            &frame_tx,
+            &ack_tx,
+        );
+        assert!(ev_rx.try_recv().is_err());
+        conn.on_page_event(
+            "Page.frameStartedLoading",
+            Some("s1"),
+            &json!({ "frameId": "F1" }),
+            &frame_tx,
+            &ack_tx,
+        );
+        match ev_rx.try_recv() {
+            Ok(Event::Loading { id, loading }) => {
+                assert_eq!(id, "t1");
+                assert!(loading);
+            }
+            other => panic!("expected Loading, got {other:?}"),
+        }
+        conn.on_page_event(
+            "Page.frameStartedLoading",
+            Some("s1"),
+            &json!({ "frameId": "SUB" }),
+            &frame_tx,
+            &ack_tx,
+        );
+        conn.on_page_event(
+            "Page.frameStoppedLoading",
+            Some("s1"),
+            &json!({ "frameId": "SUB" }),
+            &frame_tx,
+            &ack_tx,
+        );
+        assert!(ev_rx.try_recv().is_err(), "subframe events must be ignored");
+        conn.on_page_event(
+            "Page.frameStoppedLoading",
+            Some("s1"),
+            &json!({ "frameId": "F1" }),
+            &frame_tx,
+            &ack_tx,
+        );
+        match ev_rx.try_recv() {
+            Ok(Event::Loading { id, loading }) => {
+                assert_eq!(id, "t1");
+                assert!(!loading);
+            }
+            other => panic!("expected Loading, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn loading_events_pass_before_the_first_frame_commit() {
+        let (mut conn, _out_rx, ev_rx) = test_conn();
+        conn.tabs.insert(
+            "t1".to_string(),
+            Tab {
+                title: String::new(),
+                url: "https://restored.test/".to_string(),
+                session: Some("s1".to_string()),
+                casting: false,
+                main_frame: None,
+                restore_pending: true,
+                nav_failed: false,
+            },
+        );
+        conn.by_session.insert("s1".to_string(), "t1".to_string());
+        let (frame_tx, _frame_rx) = std::sync::mpsc::sync_channel(1);
+        let (ack_tx, _ack_rx) = unbounded_channel();
+        conn.on_page_event(
+            "Page.frameStartedLoading",
+            Some("s1"),
+            &json!({ "frameId": "F1" }),
+            &frame_tx,
+            &ack_tx,
+        );
+        conn.on_page_event(
+            "Page.frameStoppedLoading",
+            Some("s1"),
+            &json!({ "frameId": "F1" }),
+            &frame_tx,
+            &ack_tx,
+        );
+        match ev_rx.try_recv() {
+            Ok(Event::Loading { id, loading }) => {
+                assert_eq!(id, "t1");
+                assert!(loading);
+            }
+            other => panic!("expected Loading true, got {other:?}"),
+        }
+        match ev_rx.try_recv() {
+            Ok(Event::Loading { id, loading }) => {
+                assert_eq!(id, "t1");
+                assert!(!loading);
+            }
+            other => panic!("expected Loading false, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn dialog_opening_is_answered_on_the_opening_session() {
+        let (mut conn, mut out_rx, ev_rx) = test_conn();
+        conn.on_message(
+            &json!({
+                "method": "Page.javascriptDialogOpening",
+                "sessionId": "s1",
+                "params": { "type": "prompt", "message": "type something", "defaultPrompt": "default" }
+            })
+            .to_string(),
+            &std::sync::mpsc::sync_channel(1).0,
+            &unbounded_channel().0,
+            &mut None,
+        );
+        match ev_rx.try_recv() {
+            Ok(Event::DialogOpened {
+                kind,
+                message,
+                default_prompt,
+            }) => {
+                assert_eq!(kind, "prompt");
+                assert_eq!(message, "type something");
+                assert_eq!(default_prompt, "default");
+            }
+            other => panic!("expected DialogOpened, got {other:?}"),
+        }
+        conn.on_cmd(Cmd::HandleDialog {
+            accept: true,
+            prompt_text: Some("typed answer".to_string()),
+        });
+        let sent = drain(&mut out_rx);
+        let msg: Value = serde_json::from_str(&sent[0]).unwrap();
+        assert_eq!(msg["method"], "Page.handleJavaScriptDialog");
+        assert_eq!(msg["sessionId"], "s1");
+        assert_eq!(msg["params"]["accept"], true);
+        assert_eq!(msg["params"]["promptText"], "typed answer");
+
+        conn.on_cmd(Cmd::HandleDialog {
+            accept: false,
+            prompt_text: None,
+        });
+        let sent = drain(&mut out_rx);
+        let msg: Value = serde_json::from_str(&sent[0]).unwrap();
+        assert_eq!(msg["params"]["accept"], false);
+        assert!(msg["params"].get("promptText").is_none());
+
+        conn.on_message(
+            &json!({
+                "method": "Page.javascriptDialogClosed",
+                "sessionId": "s1",
+                "params": { "result": false, "userInput": "" }
+            })
+            .to_string(),
+            &std::sync::mpsc::sync_channel(1).0,
+            &unbounded_channel().0,
+            &mut None,
+        );
+        assert!(matches!(ev_rx.try_recv(), Ok(Event::DialogClosed)));
+        assert!(conn.dialog_session.is_none());
+        conn.on_cmd(Cmd::HandleDialog {
+            accept: true,
+            prompt_text: None,
+        });
+        assert!(
+            drain(&mut out_rx).is_empty(),
+            "no dialog, nothing to answer"
+        );
+    }
+
+    #[test]
+    fn restored_tab_ignores_placeholder_target_updates_until_navigated() {
+        let (mut conn, mut out_rx, ev_rx) = test_conn();
+        conn.tabs.insert(
+            "t1".to_string(),
+            Tab {
+                title: String::new(),
+                url: "https://saved.test/".to_string(),
+                session: Some("s1".to_string()),
+                casting: false,
+                main_frame: None,
+                restore_pending: true,
+                nav_failed: false,
+            },
+        );
+        conn.by_session.insert("s1".to_string(), "t1".to_string());
+        conn.on_target_updated(&json!({
+            "targetId": "t1", "type": "page", "url": "about:blank", "title": ""
+        }));
+        assert!(ev_rx.try_recv().is_err());
+        assert_eq!(conn.tabs["t1"].url, "https://saved.test/");
+        assert!(conn.tabs["t1"].restore_pending);
+
+        conn.on_target_updated(&json!({
+            "targetId": "t1", "type": "page", "url": "https://saved.test/", "title": "Saved"
+        }));
+        match ev_rx.try_recv() {
+            Ok(Event::TargetUpdated { id, url, title }) => {
+                assert_eq!(id, "t1");
+                assert_eq!(url, "https://saved.test/");
+                assert_eq!(title, "Saved");
+            }
+            other => panic!("expected TargetUpdated, got {other:?}"),
+        }
+        assert!(!conn.tabs["t1"].restore_pending);
+
+        conn.tabs.get_mut("t1").unwrap().restore_pending = true;
+        conn.on_cmd(Cmd::Navigate {
+            tab: "t1".to_string(),
+            url: "about:blank".to_string(),
+        });
+        assert!(!conn.tabs["t1"].restore_pending);
+        drain(&mut out_rx);
+        conn.on_target_updated(&json!({
+            "targetId": "t1", "type": "page", "url": "about:blank", "title": ""
+        }));
+        match ev_rx.try_recv() {
+            Ok(Event::TargetUpdated { url, .. }) => assert_eq!(url, "about:blank"),
+            other => panic!("expected TargetUpdated, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn navigate_queued_before_attach_still_reports_failure() {
+        let (mut conn, mut out_rx, ev_rx) = test_conn();
+        conn.tabs.insert(
+            "t1".to_string(),
+            Tab {
+                title: String::new(),
+                url: "about:blank".to_string(),
+                session: None,
+                casting: false,
+                main_frame: None,
+                restore_pending: false,
+                nav_failed: false,
+            },
+        );
+        conn.on_cmd(Cmd::Navigate {
+            tab: "t1".to_string(),
+            url: "https://bad.invalid/".to_string(),
+        });
+        assert!(
+            drain(&mut out_rx).is_empty(),
+            "nothing to send before attach"
+        );
+        conn.on_attached("t1".to_string(), &json!({ "sessionId": "s1" }));
+        let sent = drain(&mut out_rx);
+        let nav = sent
+            .iter()
+            .find(|m| m.contains("Page.navigate"))
+            .expect("queued navigate flushed on attach");
+        let id = serde_json::from_str::<Value>(nav).unwrap()["id"]
+            .as_u64()
+            .unwrap();
+        conn.on_response(
+            id,
+            &json!({ "result": { "frameId": "f1", "errorText": "net::ERR_NAME_NOT_RESOLVED" } }),
+            &mut None,
+        );
+        match ev_rx.try_recv() {
+            Ok(Event::NavigateFailed { id, url, error }) => {
+                assert_eq!(id, "t1");
+                assert_eq!(url, "https://bad.invalid/");
+                assert_eq!(error, "net::ERR_NAME_NOT_RESOLVED");
+            }
+            other => panic!("expected NavigateFailed, got {other:?}"),
+        }
+        assert_eq!(conn.tabs["t1"].url, "https://bad.invalid/");
+        assert!(conn.tabs["t1"].nav_failed);
+    }
+
+    #[test]
+    fn failed_first_navigation_keeps_url_and_reload_retries_it() {
+        let (mut conn, mut out_rx, ev_rx) = test_conn();
+        let mut tab = tab_with_session("about:blank", "s1");
+        tab.url = "about:blank".to_string();
+        conn.tabs.insert("t1".to_string(), tab);
+        conn.by_session.insert("s1".to_string(), "t1".to_string());
+        conn.on_cmd(Cmd::Navigate {
+            tab: "t1".to_string(),
+            url: "https://bad.invalid/".to_string(),
+        });
+        drain(&mut out_rx);
+        conn.on_response(
+            1,
+            &json!({ "result": { "frameId": "f1", "errorText": "net::ERR_NAME_NOT_RESOLVED" } }),
+            &mut None,
+        );
+        match ev_rx.try_recv() {
+            Ok(Event::NavigateFailed { url, .. }) => assert_eq!(url, "https://bad.invalid/"),
+            other => panic!("expected NavigateFailed, got {other:?}"),
+        }
+        conn.on_target_updated(&json!({
+            "targetId": "t1", "type": "page", "url": "about:blank", "title": ""
+        }));
+        assert!(ev_rx.try_recv().is_err());
+        assert_eq!(conn.tabs["t1"].url, "https://bad.invalid/");
+        assert!(conn.tabs["t1"].nav_failed);
+
+        conn.on_cmd(Cmd::Reload {
+            tab: "t1".to_string(),
+        });
+        let sent = drain(&mut out_rx);
+        assert_eq!(sent.len(), 1);
+        assert!(
+            sent[0].contains("Page.navigate") && sent[0].contains("https://bad.invalid/"),
+            "{sent:?}"
+        );
+        assert!(!conn.tabs["t1"].nav_failed);
     }
 }
