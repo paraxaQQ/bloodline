@@ -90,6 +90,7 @@ pub enum Cmd {
     Resize {
         width: u32,
         height: u32,
+        scale: f32,
     },
     Call {
         tab: TabId,
@@ -140,7 +141,7 @@ struct Conn {
     active: Option<TabId>,
     by_session: HashMap<String, TabId>,
     queued: HashMap<TabId, Vec<(&'static str, Value)>>,
-    viewport: Option<(u32, u32)>,
+    viewport: Option<(u32, u32, f32)>,
     pending: HashMap<u64, Pending>,
     methods: HashMap<u64, &'static str>,
 }
@@ -383,15 +384,19 @@ impl Conn {
             Cmd::Reload { tab } => {
                 self.page_call(&tab, "Page.reload", json!({ "ignoreCache": false }))
             }
-            Cmd::Resize { width, height } => {
-                self.viewport = Some((width, height));
+            Cmd::Resize {
+                width,
+                height,
+                scale,
+            } => {
+                self.viewport = Some((width, height, scale));
                 let sessions: Vec<String> = self
                     .tabs
                     .values()
                     .filter_map(|t| t.session.clone())
                     .collect();
                 for sid in sessions {
-                    set_metrics(self, &sid, width, height);
+                    set_metrics(self, &sid, width, height, scale);
                 }
             }
             Cmd::Call {
@@ -755,8 +760,8 @@ impl Conn {
         t.session = Some(sid.clone());
         self.by_session.insert(sid.clone(), tab.clone());
         self.request("Page.enable", json!({}), Some(&sid), Pending::None);
-        if let Some((w, h)) = self.viewport {
-            set_metrics(self, &sid, w, h);
+        if let Some((w, h, scale)) = self.viewport {
+            set_metrics(self, &sid, w, h, scale);
         }
         let queued = self.queued.remove(&tab).unwrap_or_default();
         for (method, params) in queued {
@@ -846,10 +851,10 @@ impl Conn {
     }
 }
 
-fn set_metrics(conn: &mut Conn, sid: &str, width: u32, height: u32) {
+fn set_metrics(conn: &mut Conn, sid: &str, width: u32, height: u32, scale: f32) {
     conn.request(
         "Emulation.setDeviceMetricsOverride",
-        json!({ "width": width, "height": height, "deviceScaleFactor": 1.0, "mobile": false }),
+        json!({ "width": width, "height": height, "deviceScaleFactor": scale, "mobile": false }),
         Some(sid),
         Pending::None,
     );

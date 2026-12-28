@@ -13,7 +13,7 @@ required = ["AGENTS.md", "docs/CONVENTIONS.md"]
 
 ## tree
 
-- `src/`: the rust shell. `main.rs` cli and startup, `app.rs` egui ui and input mapping, `cdp.rs` websocket client and tab/frame state, `engine.rs` engine discovery and launch, `nav.rs` omnibox input normalization, `store.rs` history and session files in the data dir.
+- `src/`: the rust shell. `main.rs` cli and startup, `app.rs` egui ui, input mapping, zoom and bookmark controls, `cdp.rs` websocket client and tab/frame state, `engine.rs` engine discovery and launch, `nav.rs` omnibox input normalization, `store.rs` history, bookmark and session files in the data dir.
 - `tools/`: probe and dev scripts that talk to the engine directly. `m0-probe.mjs` measures screencast and input latency, `m2-engine-check.mjs` checks popups, downloads and find/selection support.
 - `docs/`: conventions and specs. no task logs.
 - `Cargo.toml` / `Cargo.lock`: crate manifest and pinned deps. `target/` is generated, never committed.

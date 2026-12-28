@@ -14,6 +14,9 @@ use crate::store::Store;
 
 const LINE_PX: f32 = 53.0;
 const TAB_LABEL_CHARS: usize = 22;
+const ZOOM_STEPS: [f32; 13] = [
+    0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0,
+];
 const COPY_SELECTION_SCRIPT: &str = "String(window.getSelection())";
 const FIND_CLEAR_SCRIPT: &str = "(() => { window.__blf = null; const s = window.getSelection(); if (s) s.removeAllRanges(); return ''; })()";
 
@@ -40,6 +43,7 @@ struct Tab {
     tex: Option<TextureHandle>,
     css_w: f32,
     css_h: f32,
+    zoom: f32,
     hist_index: i64,
     hist_len: i64,
 }
@@ -62,12 +66,12 @@ pub struct App {
     find_id: egui::Id,
     pending_activate: bool,
     pending_focus_omnibox: bool,
-    last_viewport: Option<(u32, u32)>,
+    last_viewport: Option<(u32, u32, f32)>,
     buttons: u8,
     last_click: Option<(Instant, Pos2, u32)>,
     window_title: String,
     store: Store,
-    show_history: bool,
+    show_side_panel: bool,
     downloads: Vec<DownloadItem>,
     find: FindState,
     next_eval_tag: u64,
@@ -106,7 +110,7 @@ impl App {
             last_click: None,
             window_title: String::new(),
             store: Store::open(data_dir),
-            show_history: false,
+            show_side_panel: false,
             downloads: Vec::new(),
             find: FindState {
                 open: false,
@@ -229,6 +233,39 @@ impl App {
         }
     }
 
+    fn zoom_active(&mut self, direction: i32) {
+        let Some(id) = self.active.clone() else {
+            return;
+        };
+        if let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) {
+            t.zoom = zoom_step(t.zoom, direction);
+            self.last_viewport = None;
+        }
+    }
+
+    fn reset_zoom_active(&mut self) {
+        let Some(id) = self.active.clone() else {
+            return;
+        };
+        if let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) {
+            t.zoom = 1.0;
+            self.last_viewport = None;
+        }
+    }
+
+    fn toggle_bookmark_active(&mut self) {
+        let Some(tab) = self.active_tab() else {
+            return;
+        };
+        if !is_http_url(&tab.url) {
+            return;
+        }
+        let url = tab.url.clone();
+        let title = tab.title.clone();
+        self.store.toggle_bookmark(&url, &title);
+        self.store.flush();
+    }
+
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
         let find_open = self.find.open;
         let (
@@ -243,6 +280,11 @@ impl App {
             alt_right,
             ctrl_tab,
             esc_find,
+            ctrl_equals,
+            ctrl_plus,
+            ctrl_minus,
+            ctrl_zero,
+            ctrl_d,
         ) = ctx.input_mut(|i| {
             (
                 i.consume_key(Modifiers::CTRL, Key::L),
@@ -256,13 +298,18 @@ impl App {
                 i.consume_key(Modifiers::ALT, Key::ArrowRight),
                 i.consume_key(Modifiers::CTRL, Key::Tab),
                 find_open && i.consume_key(Modifiers::NONE, Key::Escape),
+                i.consume_key(Modifiers::CTRL, Key::Equals),
+                i.consume_key(Modifiers::CTRL, Key::Plus),
+                i.consume_key(Modifiers::CTRL, Key::Minus),
+                i.consume_key(Modifiers::CTRL, Key::Num0),
+                i.consume_key(Modifiers::CTRL, Key::D),
             )
         });
         if ctrl_l {
             ctx.memory_mut(|m| m.request_focus(self.omnibox_id));
         }
         if ctrl_h {
-            self.show_history = !self.show_history;
+            self.show_side_panel = !self.show_side_panel;
         }
         if ctrl_f {
             self.find.open = true;
@@ -295,6 +342,18 @@ impl App {
         if ctrl_tab {
             self.cycle_tab(ctx);
         }
+        if ctrl_equals || ctrl_plus {
+            self.zoom_active(1);
+        }
+        if ctrl_minus {
+            self.zoom_active(-1);
+        }
+        if ctrl_zero {
+            self.reset_zoom_active();
+        }
+        if ctrl_d {
+            self.toggle_bookmark_active();
+        }
     }
 
     fn drain_events(&mut self, ctx: &egui::Context) {
@@ -324,6 +383,7 @@ impl App {
                         tex: None,
                         css_w: 0.0,
                         css_h: 0.0,
+                        zoom: 1.0,
                         hist_index: 0,
                         hist_len: 0,
                     });
@@ -746,6 +806,11 @@ impl eframe::App for App {
             .active_tab()
             .map(|t| (t.hist_index > 0, t.hist_index + 1 < t.hist_len))
             .unwrap_or((false, false));
+        let active_url = self.active_tab().map(|t| t.url.clone());
+        let can_bookmark = active_url.as_deref().is_some_and(is_http_url);
+        let is_bookmarked = active_url
+            .as_deref()
+            .is_some_and(|u| self.store.is_bookmarked(u));
 
         let mut want_activate: Option<TabId> = None;
         let mut want_close: Option<TabId> = None;
@@ -753,9 +818,10 @@ impl eframe::App for App {
         let mut want_back = false;
         let mut want_forward = false;
         let mut want_reload = false;
-        let mut want_toggle_history = false;
+        let mut want_toggle_panel = false;
+        let mut want_toggle_bookmark = false;
         let mut navigate_input: Option<String> = None;
-        let show_history = self.show_history;
+        let show_side_panel = self.show_side_panel;
 
         egui::Panel::top("chrome").show(root, |ui| {
             ui.add_space(2.0);
@@ -793,8 +859,18 @@ impl eframe::App for App {
                 {
                     want_reload = true;
                 }
-                if ui.selectable_label(show_history, "history").clicked() {
-                    want_toggle_history = true;
+                if ui.selectable_label(show_side_panel, "history").clicked() {
+                    want_toggle_panel = true;
+                }
+                if ui
+                    .add_enabled_ui(can_bookmark, |ui| {
+                        ui.selectable_label(is_bookmarked, "bookmark")
+                            .on_hover_text("ctrl+d")
+                    })
+                    .inner
+                    .clicked()
+                {
+                    want_toggle_bookmark = true;
                 }
                 let resp = ui.add(
                     egui::TextEdit::singleline(&mut omnibox)
@@ -831,6 +907,9 @@ impl eframe::App for App {
             };
             status_line = format!("{status_line} | {text}");
         }
+        if let Some(label) = self.active_tab().and_then(|t| zoom_label(t.zoom)) {
+            status_line = format!("{status_line} | {label}");
+        }
         let status_color = if self.connected {
             Color32::DARK_GRAY
         } else {
@@ -847,7 +926,13 @@ impl eframe::App for App {
             );
         });
 
-        if self.show_history {
+        if self.show_side_panel {
+            let bookmark_items: Vec<(String, String)> = self
+                .store
+                .bookmarks
+                .iter()
+                .map(|b| (b.title.clone(), b.url.clone()))
+                .collect();
             let history_items: Vec<(String, String)> = self
                 .store
                 .history
@@ -899,15 +984,45 @@ impl eframe::App for App {
                         }
                     }
                     ui.separator();
-                    ui.strong("history");
-                    if history_items.is_empty() {
-                        ui.add(egui::Label::new(
-                            egui::RichText::new("empty").size(11.0).color(Color32::GRAY),
-                        ));
-                    }
                     egui::ScrollArea::vertical()
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
+                            ui.strong("bookmarks");
+                            if bookmark_items.is_empty() {
+                                ui.add(egui::Label::new(
+                                    egui::RichText::new("empty").size(11.0).color(Color32::GRAY),
+                                ));
+                            }
+                            for (title, url) in &bookmark_items {
+                                let label = if title.is_empty() {
+                                    url.clone()
+                                } else {
+                                    title.clone()
+                                };
+                                if ui
+                                    .selectable_label(false, truncate_chars(&label, 42))
+                                    .on_hover_text(url)
+                                    .clicked()
+                                {
+                                    open_url = Some(url.clone());
+                                }
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(truncate_chars(url, 50))
+                                            .size(10.0)
+                                            .color(Color32::GRAY),
+                                    )
+                                    .truncate(),
+                                );
+                                ui.add_space(2.0);
+                            }
+                            ui.separator();
+                            ui.strong("history");
+                            if history_items.is_empty() {
+                                ui.add(egui::Label::new(
+                                    egui::RichText::new("empty").size(11.0).color(Color32::GRAY),
+                                ));
+                            }
                             for (title, url) in &history_items {
                                 let label = if title.is_empty() {
                                     url.clone()
@@ -1020,8 +1135,11 @@ impl eframe::App for App {
             }
         }
 
-        if want_toggle_history {
-            self.show_history = !self.show_history;
+        if want_toggle_panel {
+            self.show_side_panel = !self.show_side_panel;
+        }
+        if want_toggle_bookmark {
+            self.toggle_bookmark_active();
         }
         if let Some(id) = want_activate {
             if self.active.as_deref() != Some(id.as_str()) {
@@ -1052,12 +1170,16 @@ impl eframe::App for App {
         }
 
         if self.connected && self.active.is_some() && rect.width() > 0.0 && rect.height() > 0.0 {
-            let ppp = ctx.pixels_per_point();
-            let width = (rect.width() * ppp).round().max(1.0) as u32;
-            let height = (rect.height() * ppp).round().max(1.0) as u32;
-            if self.last_viewport != Some((width, height)) {
-                self.last_viewport = Some((width, height));
-                self.send(Cmd::Resize { width, height });
+            let zoom = self.active_tab().map(|t| t.zoom).unwrap_or(1.0);
+            let (width, height, scale) =
+                viewport_metrics(rect.width(), rect.height(), ctx.pixels_per_point(), zoom);
+            if self.last_viewport != Some((width, height, scale)) {
+                self.last_viewport = Some((width, height, scale));
+                self.send(Cmd::Resize {
+                    width,
+                    height,
+                    scale,
+                });
             }
         }
 
@@ -1100,6 +1222,10 @@ impl Drop for App {
         self.store.flush();
         let _ = self.tx.send(Cmd::CloseBrowser);
     }
+}
+
+fn is_http_url(url: &str) -> bool {
+    url.starts_with("http://") || url.starts_with("https://")
 }
 
 fn truncate_chars(s: &str, max: usize) -> String {
@@ -1300,5 +1426,110 @@ fn key_cmd(tab: &TabId, kind: &'static str, k: &KeyPress, mods: Modifiers, repea
         tab: tab.clone(),
         method: "Input.dispatchKeyEvent",
         params,
+    }
+}
+
+fn zoom_index(factor: f32) -> usize {
+    let mut best = 0;
+    let mut best_diff = f32::INFINITY;
+    for (i, step) in ZOOM_STEPS.iter().enumerate() {
+        let diff = (step - factor).abs();
+        if diff < best_diff {
+            best = i;
+            best_diff = diff;
+        }
+    }
+    best
+}
+
+fn zoom_step(factor: f32, direction: i32) -> f32 {
+    let i = zoom_index(factor);
+    let next = if direction > 0 {
+        (i + 1).min(ZOOM_STEPS.len() - 1)
+    } else if direction < 0 {
+        i.saturating_sub(1)
+    } else {
+        i
+    };
+    ZOOM_STEPS[next]
+}
+
+fn zoom_label(factor: f32) -> Option<String> {
+    let percent = (factor * 100.0).round() as i32;
+    if percent == 100 {
+        None
+    } else {
+        Some(format!("{percent}%"))
+    }
+}
+
+fn viewport_metrics(width: f32, height: f32, ppp: f32, zoom: f32) -> (u32, u32, f32) {
+    let scale = ppp * zoom;
+    let css_w = (width / zoom).round().max(1.0) as u32;
+    let css_h = (height / zoom).round().max(1.0) as u32;
+    (css_w, css_h, scale)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ZOOM_STEPS, viewport_metrics, zoom_index, zoom_label, zoom_step};
+
+    #[test]
+    fn zoom_index_finds_exact_and_nearest_steps() {
+        for (i, &step) in ZOOM_STEPS.iter().enumerate() {
+            assert_eq!(zoom_index(step), i);
+        }
+        assert_eq!(ZOOM_STEPS[zoom_index(1.0)], 1.0);
+        assert_eq!(ZOOM_STEPS[zoom_index(1.2)], 1.25);
+        assert_eq!(ZOOM_STEPS[zoom_index(1.95)], 2.0);
+    }
+
+    #[test]
+    fn zoom_step_walks_steps_and_clamps() {
+        let mut z = 1.0;
+        for expected in [1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 3.0] {
+            z = zoom_step(z, 1);
+            assert_eq!(z, expected);
+        }
+        for expected in [
+            2.5, 2.0, 1.75, 1.5, 1.25, 1.1, 1.0, 0.9, 0.8, 0.75, 0.67, 0.5, 0.5,
+        ] {
+            z = zoom_step(z, -1);
+            assert_eq!(z, expected);
+        }
+        assert_eq!(zoom_step(0.4, -1), 0.5);
+        assert_eq!(zoom_step(5.0, 1), 3.0);
+        assert_eq!(zoom_step(1.25, 0), 1.25);
+    }
+
+    #[test]
+    fn zoom_label_hides_100_percent() {
+        assert_eq!(zoom_label(1.0), None);
+        assert_eq!(zoom_label(0.5).as_deref(), Some("50%"));
+        assert_eq!(zoom_label(0.67).as_deref(), Some("67%"));
+        assert_eq!(zoom_label(1.1).as_deref(), Some("110%"));
+        assert_eq!(zoom_label(1.25).as_deref(), Some("125%"));
+        assert_eq!(zoom_label(3.0).as_deref(), Some("300%"));
+    }
+
+    #[test]
+    fn viewport_metrics_combine_display_scale_and_zoom() {
+        assert_eq!(viewport_metrics(1000.0, 700.0, 1.0, 1.0), (1000, 700, 1.0));
+        assert_eq!(viewport_metrics(1000.0, 700.0, 1.5, 1.0), (1000, 700, 1.5));
+        assert_eq!(
+            viewport_metrics(1000.0, 700.0, 1.25, 1.0),
+            (1000, 700, 1.25)
+        );
+        assert_eq!(
+            viewport_metrics(1000.0, 700.0, 1.25, 1.5),
+            (667, 467, 1.875)
+        );
+        assert_eq!(viewport_metrics(1000.0, 700.0, 1.0, 0.5), (2000, 1400, 0.5));
+        assert_eq!(viewport_metrics(1.0, 1.0, 1.5, 3.0), (1, 1, 4.5));
+        for (ppp, zoom) in [(1.0, 1.0), (1.25, 1.0), (1.5, 1.0), (1.0, 2.0), (1.25, 1.5)] {
+            let (w, h, scale) = viewport_metrics(1000.0, 700.0, ppp, zoom);
+            assert!((w as f32 * scale - 1000.0 * ppp).abs() <= ppp);
+            assert!((h as f32 * scale - 700.0 * ppp).abs() <= ppp);
+        }
     }
 }

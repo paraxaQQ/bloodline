@@ -9,12 +9,14 @@ a lightweight desktop browser shell in rust around [blood-browser](https://blood
 - mouse, wheel, keyboard and text input forwarded through `Input.*`
 - history log in `history.json` (data dir) with a side panel (history button or ctrl+h), click an entry to open it
 - downloads through `Browser.setDownloadBehavior`, listed in the side panel and the status bar
+- bookmarks in `bookmarks.json` with a toolbar toggle (ctrl+d) and the side panel, click an entry to open it
+- per-tab zoom (ctrl+= / ctrl+- / ctrl+0), shown in the status bar when not at 100%
 - ctrl+f find in page (enter next, shift+enter previous, esc closes), ctrl+c copies the selection, ctrl+v pastes text
 - session restore: open tabs come back on the next launch unless a url is passed on the command line
-- other shortcuts: ctrl+l, ctrl+t, ctrl+w, ctrl+r, ctrl+tab, alt+left/right
+- other shortcuts: ctrl+l, ctrl+t, ctrl+w, ctrl+r, ctrl+tab, alt+left/right, ctrl+d, ctrl+=, ctrl+-, ctrl+0
 - cookies and localStorage persist through the engine's `--user-data-dir`
 
-shell-owned files live in the data dir (`--data-dir`, default `%LOCALAPPDATA%\bloodline` or `~/.local/share/bloodline`): `history.json`, `session.json`. downloads go to `--download-dir` as the engine sees that path (wsl needs a linux path like `/mnt/c/Users/you/Downloads`).
+shell-owned files live in the data dir (`--data-dir`, default `%LOCALAPPDATA%\bloodline` or `~/.local/share/bloodline`): `history.json`, `bookmarks.json`, `session.json`. downloads go to `--download-dir` as the engine sees that path (wsl needs a linux path like `/mnt/c/Users/you/Downloads`).
 
 ## run
 
@@ -40,4 +42,4 @@ target\release\bloodline.exe --engine "wsl.exe --exec /home/you/.local/bin/blood
 
 ## limits
 
-no bookmarks, zoom. downloads are listed for the current session only. no media, extensions, IME composition or sandbox yet; those are engine-level or later work.
+downloads are listed for the current session only. no media, extensions, IME composition or sandbox yet; those are engine-level or later work.
