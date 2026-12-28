@@ -1,18 +1,29 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::process::Child;
 use std::sync::mpsc::{Sender as EventSender, SyncSender, TrySendError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
+use tokio::net::TcpStream;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use crate::engine::{self, LaunchConfig};
+use crate::settings::Settings;
 
 pub type TabId = String;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestoredTab {
+    pub id: TabId,
+    pub url: String,
+    pub title: String,
+}
 
 #[derive(Debug)]
 pub enum Event {
@@ -30,6 +41,10 @@ pub enum Event {
     },
     TargetDestroyed {
         id: TabId,
+    },
+    TabsRestored {
+        tabs: Vec<RestoredTab>,
+        active: Option<TabId>,
     },
     Frame {
         id: TabId,
@@ -125,12 +140,47 @@ struct Tab {
     casting: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SavedTab {
+    url: String,
+    title: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SavedTabs {
+    tabs: Vec<SavedTab>,
+    active_index: Option<usize>,
+}
+
+struct Restore {
+    saved: SavedTabs,
+    slots: Vec<Option<RestoredTab>>,
+}
+
+impl Restore {
+    fn new(saved: SavedTabs) -> Self {
+        let slots = vec![None; saved.tabs.len()];
+        Restore { saved, slots }
+    }
+}
+
 enum Pending {
     None,
     Attach(TabId),
-    History { tab: TabId, go: i32 },
-    Startup { url: Option<String> },
-    Eval { tag: u64 },
+    History {
+        tab: TabId,
+        go: i32,
+    },
+    Startup {
+        url: Option<String>,
+        reconnect: bool,
+    },
+    RestoreCreate {
+        index: usize,
+    },
+    Eval {
+        tag: u64,
+    },
 }
 
 struct Conn {
@@ -138,194 +188,639 @@ struct Conn {
     events: EventSender<Event>,
     next_id: u64,
     tabs: HashMap<TabId, Tab>,
+    order: Vec<TabId>,
     active: Option<TabId>,
     by_session: HashMap<String, TabId>,
     queued: HashMap<TabId, Vec<(&'static str, Value)>>,
     viewport: Option<(u32, u32, f32)>,
     pending: HashMap<u64, Pending>,
     methods: HashMap<u64, &'static str>,
+    connected: bool,
+    last_status: Option<String>,
+    restoring: bool,
+    restore: Option<Restore>,
+    hidden: HashSet<TabId>,
 }
 
-pub async fn run(cfg: LaunchConfig, mut cmds: UnboundedReceiver<Cmd>, events: EventSender<Event>) {
-    let _ = events.send(Event::Status("connecting".to_string()));
-    let mut child: Option<Child> = None;
-    let ws_url = match resolve(&cfg, &mut child).await {
-        Ok(url) => url,
-        Err(e) => {
-            let _ = events.send(Event::Status(format!("offline: {e}")));
-            while cmds.recv().await.is_some() {}
-            return;
+fn snapshot_tabs(
+    order: &[TabId],
+    tabs: &HashMap<TabId, Tab>,
+    active: Option<&str>,
+) -> Option<SavedTabs> {
+    let mut saved = Vec::new();
+    let mut active_index = None;
+    for id in order {
+        let Some(tab) = tabs.get(id) else {
+            continue;
+        };
+        if active == Some(id.as_str()) {
+            active_index = Some(saved.len());
         }
-    };
-    let (ws, _) = match tokio_tungstenite::connect_async(ws_url.as_str()).await {
-        Ok(pair) => pair,
-        Err(e) => {
-            let _ = events.send(Event::Status(format!(
-                "offline: websocket handshake failed: {e}"
-            )));
-            stop_child(&mut child);
-            while cmds.recv().await.is_some() {}
-            return;
-        }
-    };
-    let (mut sink, mut stream) = ws.split();
-    let (out_tx, mut out_rx) = unbounded_channel::<String>();
-    tokio::spawn(async move {
-        while let Some(text) = out_rx.recv().await {
-            if sink.send(Message::Text(text.into())).await.is_err() {
-                break;
-            }
-        }
-    });
-
-    let (ack_tx, mut ack_rx) = unbounded_channel::<AckCmd>();
-    let (frame_tx, frame_rx) = std::sync::mpsc::sync_channel::<RawFrame>(1);
-    let decode_events = events.clone();
-    let decode_acks = ack_tx.clone();
-    let decoder = thread::Builder::new()
-        .name("bloodline-jpeg".to_string())
-        .spawn(move || {
-            for raw in frame_rx {
-                match decode_jpeg(&raw.jpeg) {
-                    Ok((width, height, rgba)) => {
-                        let _ = decode_events.send(Event::Frame {
-                            id: raw.tab.clone(),
-                            width,
-                            height,
-                            css_width: raw.css_w,
-                            css_height: raw.css_h,
-                            rgba,
-                        });
-                    }
-                    Err(e) => {
-                        let _ = decode_events.send(Event::Error(format!("frame decode: {e}")));
-                    }
-                }
-                let _ = decode_acks.send(AckCmd {
-                    tab: raw.tab,
-                    session_id: raw.ack,
-                });
-            }
+        saved.push(SavedTab {
+            url: tab.url.clone(),
+            title: tab.title.clone(),
         });
-    if let Err(e) = decoder {
-        let _ = events.send(Event::Status(format!(
-            "offline: cannot start decoder thread: {e}"
-        )));
-        stop_child(&mut child);
+    }
+    if saved.is_empty() {
+        None
+    } else {
+        Some(SavedTabs {
+            tabs: saved,
+            active_index,
+        })
+    }
+}
+
+const PROBE_BRIEF_TIMEOUT: Duration = Duration::from_millis(500);
+const CONNECT_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(5);
+const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const TUNNEL_START_TIMEOUT: Duration = Duration::from_secs(6);
+const ENGINE_START_TIMEOUT: Duration = Duration::from_secs(20);
+const RETRY_BACKOFF: Duration = Duration::from_millis(800);
+const HEALTH_PROBE_INTERVAL: Duration = Duration::from_secs(2);
+const HEALTH_PROBE_TIMEOUT: Duration = Duration::from_millis(1200);
+const HEALTH_PROBE_FAILS: u32 = 2;
+const BROWSER_CLOSE_GRACE: Duration = Duration::from_millis(150);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    External,
+    Tunnel,
+    Engine,
+}
+
+fn mode_of(cfg: &LaunchConfig) -> Mode {
+    if cfg.connect.is_some() {
+        Mode::External
+    } else if cfg.tunnel.is_some() {
+        Mode::Tunnel
+    } else {
+        Mode::Engine
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ConnectTarget {
+    Ws(String),
+    HostPort(String, u16),
+}
+
+fn parse_connect(raw: &str, default_port: u16) -> Result<ConnectTarget, String> {
+    if raw.starts_with("ws://") || raw.starts_with("wss://") {
+        return Ok(ConnectTarget::Ws(raw.to_string()));
+    }
+    if raw.is_empty() {
+        return Err("empty --connect address".to_string());
+    }
+    match raw.rsplit_once(':') {
+        Some((host, port)) => {
+            if host.is_empty() {
+                return Err(format!("bad --connect address '{raw}'"));
+            }
+            let port = port
+                .parse::<u16>()
+                .map_err(|_| format!("bad --connect address '{raw}'"))?;
+            Ok(ConnectTarget::HostPort(host.to_string(), port))
+        }
+        None => Ok(ConnectTarget::HostPort(raw.to_string(), default_port)),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ownership {
+    External,
+    OwnedTunnel,
+    OwnedEngine,
+}
+
+fn ownership_after_probe(mode: Mode, already_answering: bool) -> Ownership {
+    match mode {
+        Mode::External => Ownership::External,
+        Mode::Tunnel if already_answering => Ownership::External,
+        Mode::Tunnel => Ownership::OwnedTunnel,
+        Mode::Engine if already_answering => Ownership::External,
+        Mode::Engine => Ownership::OwnedEngine,
+    }
+}
+
+fn probe_endpoint(cfg: &LaunchConfig) -> Option<(String, u16)> {
+    match &cfg.connect {
+        Some(raw) => match parse_connect(raw, cfg.port) {
+            Ok(ConnectTarget::HostPort(host, port)) => Some((host, port)),
+            Ok(ConnectTarget::Ws(_)) | Err(_) => None,
+        },
+        None => Some(("127.0.0.1".to_string(), cfg.port)),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OwnedKind {
+    Tunnel,
+    Engine,
+}
+
+impl OwnedKind {
+    fn label(self) -> &'static str {
+        match self {
+            OwnedKind::Tunnel => "tunnel",
+            OwnedKind::Engine => "engine",
+        }
+    }
+}
+
+struct Owned {
+    kind: OwnedKind,
+    child: Child,
+}
+
+fn stop_owned(owned: &mut Option<Owned>) {
+    if let Some(mut o) = owned.take() {
+        let _ = o.child.kill();
+        let _ = o.child.wait();
+        eprintln!("bloodline: stopped owned {}", o.kind.label());
+    }
+}
+
+fn emit_status(events: &EventSender<Event>, last: &mut Option<String>, status: String) {
+    if last.as_deref() == Some(status.as_str()) {
         return;
     }
+    eprintln!("bloodline: {status}");
+    let _ = events.send(Event::Status(status.clone()));
+    *last = Some(status);
+}
 
-    let mut conn = Conn {
-        out: out_tx,
-        events: events.clone(),
-        next_id: 1,
-        tabs: HashMap::new(),
-        active: None,
-        by_session: HashMap::new(),
-        queued: HashMap::new(),
-        viewport: None,
-        pending: HashMap::new(),
-        methods: HashMap::new(),
-    };
-    conn.request(
-        "Target.setDiscoverTargets",
-        json!({ "discover": true }),
-        None,
-        Pending::None,
-    );
-    conn.request("Browser.getVersion", json!({}), None, Pending::None);
-    conn.request(
-        "Browser.setDownloadBehavior",
-        json!({ "behavior": "allow", "downloadPath": cfg.download_dir, "eventsEnabled": true }),
-        None,
-        Pending::None,
-    );
-    conn.request(
-        "Target.getTargets",
-        json!({}),
-        None,
-        Pending::Startup {
-            url: cfg.initial_url.clone(),
-        },
-    );
+enum Probed {
+    Exit,
+    Ready(Result<String, String>),
+}
 
+enum Flow {
+    Continue,
+    Exit,
+}
+
+async fn wait_probe(
+    cmds: &mut UnboundedReceiver<Cmd>,
+    host: String,
+    port: u16,
+    timeout: Duration,
+) -> Probed {
+    let task = tokio::task::spawn_blocking(move || engine::wait_for_ws(&host, port, timeout));
+    tokio::pin!(task);
     loop {
         tokio::select! {
+            res = &mut task => {
+                return Probed::Ready(
+                    res.map_err(|e| format!("discovery task: {e}")).and_then(|r| r),
+                );
+            }
             cmd = cmds.recv() => match cmd {
-                Some(Cmd::CloseBrowser) | None => {
-                    conn.request("Browser.close", json!({}), None, Pending::None);
-                    tokio::time::sleep(Duration::from_millis(150)).await;
-                    break;
-                }
-                Some(c) => conn.on_cmd(c),
+                Some(Cmd::CloseBrowser) | None => return Probed::Exit,
+                Some(_) => {}
             },
-            ack = ack_rx.recv() => {
-                if let Some(a) = ack {
-                    conn.on_ack(a);
-                }
-            }
-            msg = stream.next() => match msg {
-                Some(Ok(Message::Text(text))) => conn.on_message(text.as_str(), &frame_tx, &ack_tx),
-                Some(Ok(Message::Close(_))) | None => {
-                    let _ = events.send(Event::Status("offline: engine closed the connection".to_string()));
-                    break;
-                }
-                Some(Ok(_)) => {}
-                Some(Err(e)) => {
-                    let _ = events.send(Event::Status(format!("offline: websocket error: {e}")));
-                    break;
-                }
-            }
         }
     }
-    drop(conn);
-    stop_child(&mut child);
 }
 
-async fn resolve(cfg: &LaunchConfig, child: &mut Option<Child>) -> Result<String, String> {
-    if let Some(connect) = &cfg.connect {
-        if connect.starts_with("ws://") || connect.starts_with("wss://") {
-            return Ok(connect.clone());
-        }
-        let (host, port) = match connect.rsplit_once(':') {
-            Some((h, p)) => (
-                h.to_string(),
-                p.parse::<u16>()
-                    .map_err(|_| format!("bad --connect address '{connect}'"))?,
-            ),
-            None => (connect.clone(), cfg.port),
+async fn wait_spawned_ready(
+    cmds: &mut UnboundedReceiver<Cmd>,
+    owned: &mut Option<Owned>,
+    port: u16,
+    timeout: Duration,
+) -> Probed {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let label = match owned.as_mut() {
+            Some(o) => match o.child.try_wait() {
+                Ok(Some(status)) => {
+                    return Probed::Ready(Err(format!(
+                        "{} exited early: {status}",
+                        o.kind.label()
+                    )));
+                }
+                Ok(None) => o.kind.label(),
+                Err(e) => {
+                    return Probed::Ready(Err(format!("cannot check {}: {e}", o.kind.label())));
+                }
+            },
+            None => return Probed::Ready(Err("no owned process to wait for".to_string())),
         };
-        return tokio::task::spawn_blocking(move || {
-            engine::wait_for_ws(&host, port, Duration::from_secs(5))
-        })
-        .await
-        .map_err(|e| format!("discovery task: {e}"))?;
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Probed::Ready(Err(format!(
+                "{label} did not open 127.0.0.1:{port} within {}ms",
+                timeout.as_millis()
+            )));
+        }
+        let step = left.min(Duration::from_millis(200));
+        let task =
+            tokio::task::spawn_blocking(move || engine::wait_for_ws("127.0.0.1", port, step));
+        tokio::pin!(task);
+        loop {
+            tokio::select! {
+                res = &mut task => {
+                    match res {
+                        Ok(Ok(ws)) => return Probed::Ready(Ok(ws)),
+                        Ok(Err(_)) => break,
+                        Err(e) => return Probed::Ready(Err(format!("discovery task: {e}"))),
+                    }
+                }
+                cmd = cmds.recv() => match cmd {
+                    Some(Cmd::CloseBrowser) | None => return Probed::Exit,
+                    Some(_) => {}
+                },
+            }
+        }
     }
-    if cfg.engine.is_none() {
-        std::fs::create_dir_all(&cfg.profile_dir).map_err(|e| {
-            format!(
-                "cannot create profile dir {}: {e}",
-                cfg.profile_dir.display()
-            )
-        })?;
-    }
-    let command = cfg
-        .engine
-        .clone()
-        .unwrap_or_else(|| engine::default_engine_command(cfg.port, &cfg.profile_dir));
-    *child = Some(engine::start_engine(&command)?);
-    let port = cfg.port;
-    tokio::task::spawn_blocking(move || {
-        engine::wait_for_ws("127.0.0.1", port, Duration::from_secs(20))
-    })
-    .await
-    .map_err(|e| format!("discovery task: {e}"))?
 }
 
-fn stop_child(child: &mut Option<Child>) {
-    if let Some(mut c) = child.take() {
-        let _ = c.kill();
-        let _ = c.wait();
+async fn spawn_owned(
+    cfg: &LaunchConfig,
+    cmds: &mut UnboundedReceiver<Cmd>,
+    owned: &mut Option<Owned>,
+    kind: OwnedKind,
+    command: &[String],
+    timeout: Duration,
+) -> Result<Option<String>, String> {
+    stop_owned(owned);
+    let child = match kind {
+        OwnedKind::Engine => engine::start_engine(command)?,
+        OwnedKind::Tunnel => engine::start_process(command, kind.label())?,
+    };
+    eprintln!("bloodline: spawned owned {}", kind.label());
+    *owned = Some(Owned { kind, child });
+    match wait_spawned_ready(cmds, owned, cfg.port, timeout).await {
+        Probed::Exit => {
+            stop_owned(owned);
+            Ok(None)
+        }
+        Probed::Ready(Ok(url)) => Ok(Some(url)),
+        Probed::Ready(Err(e)) => {
+            stop_owned(owned);
+            Err(e)
+        }
+    }
+}
+
+async fn prepare(
+    cfg: &LaunchConfig,
+    mode: Mode,
+    cmds: &mut UnboundedReceiver<Cmd>,
+    owned: &mut Option<Owned>,
+) -> Result<Option<String>, String> {
+    if let Some(connect) = &cfg.connect {
+        return match parse_connect(connect, cfg.port)? {
+            ConnectTarget::Ws(url) => Ok(Some(url)),
+            ConnectTarget::HostPort(host, port) => {
+                match wait_probe(cmds, host, port, CONNECT_DISCOVERY_TIMEOUT).await {
+                    Probed::Exit => Ok(None),
+                    Probed::Ready(Ok(url)) => Ok(Some(url)),
+                    Probed::Ready(Err(e)) => Err(e),
+                }
+            }
+        };
+    }
+    let answering =
+        match wait_probe(cmds, "127.0.0.1".to_string(), cfg.port, PROBE_BRIEF_TIMEOUT).await {
+            Probed::Exit => return Ok(None),
+            Probed::Ready(r) => r.ok(),
+        };
+    match ownership_after_probe(mode, answering.is_some()) {
+        Ownership::External => match answering {
+            Some(url) => Ok(Some(url)),
+            None => Err("engine answered the probe without a websocket url".to_string()),
+        },
+        Ownership::OwnedTunnel => {
+            let command = cfg
+                .tunnel
+                .clone()
+                .ok_or_else(|| "tunnel mode without a tunnel command".to_string())?;
+            spawn_owned(
+                cfg,
+                cmds,
+                owned,
+                OwnedKind::Tunnel,
+                &command,
+                TUNNEL_START_TIMEOUT,
+            )
+            .await
+        }
+        Ownership::OwnedEngine => {
+            if cfg.engine.is_none() {
+                std::fs::create_dir_all(&cfg.profile_dir).map_err(|e| {
+                    format!(
+                        "cannot create profile dir {}: {e}",
+                        cfg.profile_dir.display()
+                    )
+                })?;
+            }
+            let command = cfg
+                .engine
+                .clone()
+                .unwrap_or_else(|| engine::default_engine_command(cfg.port, &cfg.profile_dir));
+            spawn_owned(
+                cfg,
+                cmds,
+                owned,
+                OwnedKind::Engine,
+                &command,
+                ENGINE_START_TIMEOUT,
+            )
+            .await
+        }
+    }
+}
+
+#[allow(clippy::large_enum_variant)]
+enum ConnectOutcome {
+    Exit,
+    Ready(Result<WebSocketStream<MaybeTlsStream<TcpStream>>, String>),
+}
+
+async fn connect_ws(url: &str, cmds: &mut UnboundedReceiver<Cmd>) -> ConnectOutcome {
+    let fut = tokio::time::timeout(WS_CONNECT_TIMEOUT, tokio_tungstenite::connect_async(url));
+    tokio::pin!(fut);
+    loop {
+        tokio::select! {
+            res = &mut fut => {
+                let out = match res {
+                    Ok(Ok((ws, _))) => Ok(ws),
+                    Ok(Err(e)) => Err(format!("websocket handshake failed: {e}")),
+                    Err(_) => Err(format!(
+                        "websocket handshake timed out after {}s",
+                        WS_CONNECT_TIMEOUT.as_secs()
+                    )),
+                };
+                return ConnectOutcome::Ready(out);
+            }
+            cmd = cmds.recv() => match cmd {
+                Some(Cmd::CloseBrowser) | None => return ConnectOutcome::Exit,
+                Some(_) => {}
+            },
+        }
+    }
+}
+
+async fn backoff(cmds: &mut UnboundedReceiver<Cmd>) -> Flow {
+    let sleep = tokio::time::sleep(RETRY_BACKOFF);
+    tokio::pin!(sleep);
+    loop {
+        tokio::select! {
+            _ = &mut sleep => return Flow::Continue,
+            cmd = cmds.recv() => match cmd {
+                Some(Cmd::CloseBrowser) | None => return Flow::Exit,
+                Some(_) => {}
+            },
+        }
+    }
+}
+
+pub async fn run(
+    cfg: LaunchConfig,
+    save_settings: Option<(PathBuf, Settings)>,
+    mut cmds: UnboundedReceiver<Cmd>,
+    events: EventSender<Event>,
+) {
+    let mode = mode_of(&cfg);
+    let mut last_status: Option<String> = None;
+    emit_status(&events, &mut last_status, "connecting".to_string());
+    let mut save = save_settings;
+    let mut connected_once = false;
+    let mut owned: Option<Owned> = None;
+    let mut saved: Option<SavedTabs> = None;
+
+    loop {
+        let ws_url = match prepare(&cfg, mode, &mut cmds, &mut owned).await {
+            Ok(Some(url)) => url,
+            Ok(None) => {
+                stop_owned(&mut owned);
+                return;
+            }
+            Err(e) => {
+                stop_owned(&mut owned);
+                emit_status(&events, &mut last_status, format!("offline: {e}; retrying"));
+                if let Flow::Exit = backoff(&mut cmds).await {
+                    return;
+                }
+                continue;
+            }
+        };
+        let ws = match connect_ws(&ws_url, &mut cmds).await {
+            ConnectOutcome::Exit => {
+                stop_owned(&mut owned);
+                return;
+            }
+            ConnectOutcome::Ready(Ok(ws)) => ws,
+            ConnectOutcome::Ready(Err(e)) => {
+                stop_owned(&mut owned);
+                emit_status(&events, &mut last_status, format!("offline: {e}; retrying"));
+                if let Flow::Exit = backoff(&mut cmds).await {
+                    return;
+                }
+                continue;
+            }
+        };
+        let (mut sink, mut stream) = ws.split();
+        let (out_tx, mut out_rx) = unbounded_channel::<String>();
+        let writer = tokio::spawn(async move {
+            while let Some(text) = out_rx.recv().await {
+                if sink.send(Message::Text(text.into())).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let (ack_tx, mut ack_rx) = unbounded_channel::<AckCmd>();
+        let (frame_tx, frame_rx) = std::sync::mpsc::sync_channel::<RawFrame>(1);
+        let decode_events = events.clone();
+        let decode_acks = ack_tx.clone();
+        let decoder = thread::Builder::new()
+            .name("bloodline-jpeg".to_string())
+            .spawn(move || {
+                for raw in frame_rx {
+                    match decode_jpeg(&raw.jpeg) {
+                        Ok((width, height, rgba)) => {
+                            let _ = decode_events.send(Event::Frame {
+                                id: raw.tab.clone(),
+                                width,
+                                height,
+                                css_width: raw.css_w,
+                                css_height: raw.css_h,
+                                rgba,
+                            });
+                        }
+                        Err(e) => {
+                            let _ = decode_events.send(Event::Error(format!("frame decode: {e}")));
+                        }
+                    }
+                    let _ = decode_acks.send(AckCmd {
+                        tab: raw.tab,
+                        session_id: raw.ack,
+                    });
+                }
+            });
+        let decoder = match decoder {
+            Ok(handle) => handle,
+            Err(e) => {
+                drop(out_tx);
+                writer.abort();
+                stop_owned(&mut owned);
+                emit_status(
+                    &events,
+                    &mut last_status,
+                    format!("offline: cannot start decoder thread: {e}; retrying"),
+                );
+                if let Flow::Exit = backoff(&mut cmds).await {
+                    return;
+                }
+                continue;
+            }
+        };
+
+        let mut conn = Conn {
+            out: out_tx,
+            events: events.clone(),
+            next_id: 1,
+            tabs: HashMap::new(),
+            order: Vec::new(),
+            active: None,
+            by_session: HashMap::new(),
+            queued: HashMap::new(),
+            viewport: None,
+            pending: HashMap::new(),
+            methods: HashMap::new(),
+            connected: false,
+            last_status: last_status.clone(),
+            restoring: saved.is_some(),
+            restore: saved.clone().map(Restore::new),
+            hidden: HashSet::new(),
+        };
+        let reconnect = connected_once;
+        conn.request(
+            "Target.setDiscoverTargets",
+            json!({ "discover": true }),
+            None,
+            Pending::None,
+        );
+        conn.request("Browser.getVersion", json!({}), None, Pending::None);
+        conn.request(
+            "Browser.setDownloadBehavior",
+            json!({ "behavior": "allow", "downloadPath": cfg.download_dir, "eventsEnabled": true }),
+            None,
+            Pending::None,
+        );
+        conn.request(
+            "Target.getTargets",
+            json!({}),
+            None,
+            Pending::Startup {
+                url: cfg.initial_url.clone(),
+                reconnect,
+            },
+        );
+
+        let probe_addr = probe_endpoint(&cfg);
+        let mut probe_tick = tokio::time::interval(HEALTH_PROBE_INTERVAL);
+        probe_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        probe_tick.tick().await;
+        let (probe_tx, mut probe_rx) = unbounded_channel::<bool>();
+        let mut probe_in_flight = false;
+        let mut probe_fails: u32 = 0;
+        let mut exit = false;
+        let mut reason: Option<String> = None;
+
+        loop {
+            tokio::select! {
+                cmd = cmds.recv() => match cmd {
+                    Some(Cmd::CloseBrowser) | None => {
+                        exit = true;
+                        break;
+                    }
+                    Some(c) => conn.on_cmd(c),
+                },
+                ack = ack_rx.recv() => {
+                    if let Some(a) = ack {
+                        conn.on_ack(a);
+                    }
+                }
+                msg = stream.next() => match msg {
+                    Some(Ok(Message::Text(text))) => {
+                        conn.on_message(text.as_str(), &frame_tx, &ack_tx, &mut save);
+                    }
+                    Some(Ok(Message::Close(_))) | None => {
+                        reason = Some("engine closed the connection".to_string());
+                        break;
+                    }
+                    Some(Ok(_)) => {}
+                    Some(Err(e)) => {
+                        reason = Some(format!("websocket error: {e}"));
+                        break;
+                    }
+                },
+                _ = probe_tick.tick(), if probe_addr.is_some() => {
+                    if !probe_in_flight {
+                        probe_in_flight = true;
+                        if let Some((host, port)) = probe_addr.clone() {
+                            let tx = probe_tx.clone();
+                            tokio::task::spawn_blocking(move || {
+                                let ok =
+                                    engine::wait_for_ws(&host, port, HEALTH_PROBE_TIMEOUT).is_ok();
+                                let _ = tx.send(ok);
+                            });
+                        }
+                    }
+                }
+                Some(ok) = probe_rx.recv() => {
+                    probe_in_flight = false;
+                    if ok {
+                        probe_fails = 0;
+                    } else {
+                        probe_fails += 1;
+                        if probe_fails >= HEALTH_PROBE_FAILS {
+                            reason = Some("engine stopped answering the health check".to_string());
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        if conn.connected {
+            connected_once = true;
+        }
+        let prev_status = conn.last_status.take();
+        if exit {
+            if mode == Mode::Engine && owned.is_some() {
+                conn.request("Browser.close", json!({}), None, Pending::None);
+                tokio::time::sleep(BROWSER_CLOSE_GRACE).await;
+            }
+            drop(conn);
+            drop(stream);
+            drop(frame_tx);
+            let _ = decoder.join();
+            stop_owned(&mut owned);
+            return;
+        }
+        if conn.restore.is_none() {
+            saved = snapshot_tabs(&conn.order, &conn.tabs, conn.active.as_deref());
+        }
+        let reason = reason.unwrap_or_else(|| "connection lost".to_string());
+        drop(conn);
+        writer.abort();
+        drop(stream);
+        drop(frame_tx);
+        let _ = decoder.join();
+        last_status = prev_status;
+        emit_status(
+            &events,
+            &mut last_status,
+            format!("offline: {reason}; retrying"),
+        );
+        stop_owned(&mut owned);
+        if let Flow::Exit = backoff(&mut cmds).await {
+            return;
+        }
     }
 }
 
@@ -452,10 +947,16 @@ impl Conn {
         }
     }
 
-    fn activate(&mut self, tab: &str) {
-        if !self.tabs.contains_key(tab) {
+    fn set_status(&mut self, status: String) {
+        if self.last_status.as_deref() == Some(status.as_str()) {
             return;
         }
+        eprintln!("bloodline: {status}");
+        let _ = self.events.send(Event::Status(status.clone()));
+        self.last_status = Some(status);
+    }
+
+    fn activate(&mut self, tab: &str) {
         let old = self.active.replace(tab.to_string());
         if let Some(old) = old {
             if old != tab {
@@ -510,6 +1011,7 @@ impl Conn {
         text: &str,
         frame_tx: &SyncSender<RawFrame>,
         ack_tx: &UnboundedSender<AckCmd>,
+        save: &mut Option<(PathBuf, Settings)>,
     ) {
         let Ok(v) = serde_json::from_str::<Value>(text) else {
             let _ = self.events.send(Event::Error(
@@ -518,7 +1020,7 @@ impl Conn {
             return;
         };
         if let Some(id) = v.get("id").and_then(Value::as_u64) {
-            self.on_response(id, &v);
+            self.on_response(id, &v, save);
             return;
         }
         let Some(method) = v.get("method").and_then(Value::as_str) else {
@@ -562,7 +1064,7 @@ impl Conn {
         }
     }
 
-    fn on_response(&mut self, id: u64, v: &Value) {
+    fn on_response(&mut self, id: u64, v: &Value, save: &mut Option<(PathBuf, Settings)>) {
         let method = self.methods.remove(&id).unwrap_or("?");
         if let Some(err) = v.get("error") {
             let msg = err["message"].as_str().unwrap_or("unknown error");
@@ -571,12 +1073,19 @@ impl Conn {
                     let _ = self
                         .events
                         .send(Event::Error(format!("{method} failed: {msg}")));
-                    self.request(
-                        "Target.closeTarget",
-                        json!({ "targetId": tab }),
-                        None,
-                        Pending::None,
-                    );
+                    if self.restoring {
+                        self.abort_restore(format!("cannot attach restored tab: {msg}"));
+                    } else {
+                        self.request(
+                            "Target.closeTarget",
+                            json!({ "targetId": tab }),
+                            None,
+                            Pending::None,
+                        );
+                    }
+                }
+                Some(Pending::RestoreCreate { .. }) => {
+                    self.abort_restore(format!("cannot create restored tab: {msg}"));
                 }
                 Some(Pending::Eval { tag }) => {
                     let _ = self.events.send(Event::Eval {
@@ -597,12 +1106,29 @@ impl Conn {
         match self.pending.remove(&id) {
             Some(Pending::Attach(tab)) => self.on_attached(tab, &result),
             Some(Pending::History { tab, go }) => self.on_history(&tab, go, &result),
-            Some(Pending::Startup { url }) => self.on_startup(url.as_deref(), &result),
+            Some(Pending::RestoreCreate { index }) => {
+                if let Some(id) = result["targetId"].as_str() {
+                    self.begin_restore_target(index, id);
+                } else {
+                    self.abort_restore("createTarget returned no targetId".to_string());
+                }
+            }
+            Some(Pending::Startup { url, reconnect }) => {
+                self.on_startup(url.as_deref(), reconnect, &result)
+            }
             Some(Pending::Eval { tag }) => self.on_eval(tag, &result),
             _ => {
                 if method == "Browser.getVersion" {
                     let rev = result["revision"].as_str().unwrap_or("unknown");
-                    let _ = self.events.send(Event::Status(format!("connected: {rev}")));
+                    self.connected = true;
+                    self.set_status(format!("connected: {rev}"));
+                    if let Some((path, settings)) = save.take()
+                        && let Err(e) = settings.save(&path)
+                    {
+                        let _ = self
+                            .events
+                            .send(Event::Error(format!("cannot save settings: {e}")));
+                    }
                 }
             }
         }
@@ -633,11 +1159,42 @@ impl Conn {
         });
     }
 
-    fn on_startup(&mut self, url: Option<&str>, result: &Value) {
-        let existing = result["targetInfos"]
+    fn on_startup(&mut self, url: Option<&str>, reconnect: bool, result: &Value) {
+        let pages: Vec<Value> = result["targetInfos"]
             .as_array()
-            .and_then(|all| all.iter().find(|info| info["type"] == "page"));
-        match existing {
+            .map(|all| {
+                all.iter()
+                    .filter(|info| info["type"] == "page")
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        if reconnect {
+            if let Some(saved) = self.restore.as_ref().map(|r| r.saved.clone()) {
+                eprintln!("bloodline: restoring {} tabs", saved.tabs.len());
+                let start = match pages.first().and_then(|info| info["targetId"].as_str()) {
+                    Some(id) => {
+                        self.begin_restore_target(0, id);
+                        1
+                    }
+                    None => 0,
+                };
+                for index in start..saved.tabs.len() {
+                    self.request(
+                        "Target.createTarget",
+                        json!({ "url": "about:blank" }),
+                        None,
+                        Pending::RestoreCreate { index },
+                    );
+                }
+                return;
+            }
+            for info in &pages {
+                self.on_target_created(info);
+            }
+            return;
+        }
+        match pages.first() {
             Some(info) => {
                 let id = info["targetId"].as_str().unwrap_or("");
                 let current = info["url"].as_str().unwrap_or("");
@@ -657,6 +1214,100 @@ impl Conn {
                 );
             }
         }
+        for info in &pages {
+            self.on_target_created(info);
+        }
+    }
+
+    fn begin_restore_target(&mut self, index: usize, id: &str) {
+        let Some(saved) = self
+            .restore
+            .as_ref()
+            .and_then(|r| r.saved.tabs.get(index))
+            .cloned()
+        else {
+            return;
+        };
+        let url = if saved.url.is_empty() {
+            "about:blank".to_string()
+        } else {
+            saved.url.clone()
+        };
+        let id = id.to_string();
+        if let Some(restore) = self.restore.as_mut() {
+            restore.slots[index] = Some(RestoredTab {
+                id: id.clone(),
+                url: url.clone(),
+                title: saved.title.clone(),
+            });
+        }
+        self.hidden.insert(id.clone());
+        self.tabs.insert(
+            id.clone(),
+            Tab {
+                title: saved.title,
+                url: url.clone(),
+                session: None,
+                casting: false,
+            },
+        );
+        self.request(
+            "Target.attachToTarget",
+            json!({ "targetId": id, "flatten": true }),
+            None,
+            Pending::Attach(id.clone()),
+        );
+        if url != "about:blank" {
+            self.page_call(&id, "Page.navigate", json!({ "url": url }));
+        }
+    }
+
+    fn maybe_finish_restore(&mut self) {
+        let ready = self
+            .restore
+            .as_ref()
+            .is_some_and(|r| r.slots.iter().all(Option::is_some))
+            && self.hidden.is_empty();
+        if !ready {
+            return;
+        }
+        let Some(restore) = self.restore.take() else {
+            return;
+        };
+        let mut tabs = Vec::new();
+        let mut active = None;
+        for (index, slot) in restore.slots.into_iter().enumerate() {
+            let Some(slot) = slot else {
+                continue;
+            };
+            let (url, title) = self
+                .tabs
+                .get(&slot.id)
+                .map(|t| (t.url.clone(), t.title.clone()))
+                .unwrap_or((slot.url, slot.title));
+            if restore.saved.active_index == Some(index) {
+                active = Some(slot.id.clone());
+            }
+            tabs.push(RestoredTab {
+                id: slot.id,
+                url,
+                title,
+            });
+        }
+        self.order = tabs.iter().map(|t| t.id.clone()).collect();
+        self.active = active.clone();
+        self.restoring = false;
+        self.hidden.clear();
+        eprintln!("bloodline: restored {} tabs", tabs.len());
+        let _ = self.events.send(Event::TabsRestored { tabs, active });
+    }
+
+    fn abort_restore(&mut self, reason: String) {
+        eprintln!("bloodline: restore failed: {reason}");
+        let _ = self.events.send(Event::Error(reason));
+        self.restoring = false;
+        self.restore = None;
+        self.hidden.clear();
     }
 
     fn on_target_created(&mut self, info: &Value) {
@@ -664,6 +1315,9 @@ impl Conn {
             return;
         };
         if info["type"].as_str() != Some("page") {
+            return;
+        }
+        if self.restoring {
             return;
         }
         let url = info["url"].as_str().unwrap_or("").to_string();
@@ -684,6 +1338,7 @@ impl Conn {
             return;
         }
         let id = id.to_string();
+        self.order.push(id.clone());
         self.tabs.insert(
             id.clone(),
             Tab {
@@ -722,6 +1377,9 @@ impl Conn {
         };
         t.url = url.clone();
         t.title = title.clone();
+        if self.restoring && self.hidden.contains(id) {
+            return;
+        }
         let _ = self.events.send(Event::TargetUpdated {
             id: id.to_string(),
             url,
@@ -730,9 +1388,14 @@ impl Conn {
     }
 
     fn on_target_destroyed(&mut self, id: &str) {
+        if self.restoring && self.hidden.remove(id) {
+            self.abort_restore("a tab closed before it finished restoring".to_string());
+            return;
+        }
         self.tabs.remove(id);
         self.by_session.retain(|_, tab| tab != id);
         self.queued.remove(id);
+        self.order.retain(|t| t != id);
         if self.active.as_deref() == Some(id) {
             self.active = None;
         }
@@ -766,6 +1429,11 @@ impl Conn {
         let queued = self.queued.remove(&tab).unwrap_or_default();
         for (method, params) in queued {
             self.request(method, params, Some(&sid), Pending::None);
+        }
+        if self.restoring {
+            self.hidden.remove(&tab);
+            self.maybe_finish_restore();
+            return;
         }
         if self.active.as_deref() == Some(tab.as_str()) {
             self.start_cast(&tab, &sid);
@@ -886,4 +1554,354 @@ fn decode_jpeg(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
         other => return Err(format!("unsupported jpeg pixel format {other:?}")),
     };
     Ok((width, height, rgba))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc::channel;
+
+    fn launch_cfg(connect: Option<&str>, tunnel: bool, engine: bool, port: u16) -> LaunchConfig {
+        LaunchConfig {
+            connect: connect.map(str::to_string),
+            tunnel: tunnel.then(|| vec!["tunnel-cmd".to_string()]),
+            engine: engine.then(|| vec!["engine-cmd".to_string()]),
+            port,
+            profile_dir: PathBuf::from("profile"),
+            download_dir: "downloads".to_string(),
+            initial_url: None,
+        }
+    }
+
+    fn test_conn() -> (
+        Conn,
+        UnboundedReceiver<String>,
+        std::sync::mpsc::Receiver<Event>,
+    ) {
+        let (out_tx, out_rx) = unbounded_channel::<String>();
+        let (ev_tx, ev_rx) = channel();
+        let conn = Conn {
+            out: out_tx,
+            events: ev_tx,
+            next_id: 1,
+            tabs: HashMap::new(),
+            order: Vec::new(),
+            active: None,
+            by_session: HashMap::new(),
+            queued: HashMap::new(),
+            viewport: None,
+            pending: HashMap::new(),
+            methods: HashMap::new(),
+            connected: false,
+            last_status: None,
+            restoring: false,
+            restore: None,
+            hidden: HashSet::new(),
+        };
+        (conn, out_rx, ev_rx)
+    }
+
+    fn drain(rx: &mut UnboundedReceiver<String>) -> Vec<String> {
+        let mut out = Vec::new();
+        while let Ok(s) = rx.try_recv() {
+            out.push(s);
+        }
+        out
+    }
+
+    #[test]
+    fn connect_parsing_prefers_ws_urls_and_splits_host_port() {
+        assert_eq!(
+            parse_connect("ws://127.0.0.1:9222/devtools/browser/x", 1),
+            Ok(ConnectTarget::Ws(
+                "ws://127.0.0.1:9222/devtools/browser/x".to_string()
+            ))
+        );
+        assert_eq!(
+            parse_connect("wss://vps.example/cdp", 1),
+            Ok(ConnectTarget::Ws("wss://vps.example/cdp".to_string()))
+        );
+        assert_eq!(
+            parse_connect("vps.example:9333", 9222),
+            Ok(ConnectTarget::HostPort("vps.example".to_string(), 9333))
+        );
+        assert_eq!(
+            parse_connect("vps.example", 9222),
+            Ok(ConnectTarget::HostPort("vps.example".to_string(), 9222))
+        );
+        assert!(parse_connect("vps.example:abc", 9222).is_err());
+        assert!(parse_connect("", 9222).is_err());
+        assert!(parse_connect(":9222", 9222).is_err());
+    }
+
+    #[test]
+    fn mode_precedence_is_connect_then_tunnel_then_engine() {
+        assert_eq!(
+            mode_of(&launch_cfg(Some("h:1"), true, true, 9222)),
+            Mode::External
+        );
+        assert_eq!(mode_of(&launch_cfg(None, true, true, 9222)), Mode::Tunnel);
+        assert_eq!(mode_of(&launch_cfg(None, false, true, 9222)), Mode::Engine);
+        assert_eq!(mode_of(&launch_cfg(None, false, false, 9222)), Mode::Engine);
+    }
+
+    #[test]
+    fn ownership_only_spawns_when_nothing_answers() {
+        assert_eq!(
+            ownership_after_probe(Mode::External, false),
+            Ownership::External
+        );
+        assert_eq!(
+            ownership_after_probe(Mode::External, true),
+            Ownership::External
+        );
+        assert_eq!(
+            ownership_after_probe(Mode::Tunnel, true),
+            Ownership::External
+        );
+        assert_eq!(
+            ownership_after_probe(Mode::Tunnel, false),
+            Ownership::OwnedTunnel
+        );
+        assert_eq!(
+            ownership_after_probe(Mode::Engine, true),
+            Ownership::External
+        );
+        assert_eq!(
+            ownership_after_probe(Mode::Engine, false),
+            Ownership::OwnedEngine
+        );
+    }
+
+    #[test]
+    fn probe_endpoint_skips_direct_websocket_urls() {
+        assert_eq!(
+            probe_endpoint(&launch_cfg(Some("ws://127.0.0.1:9222/x"), false, false, 1)),
+            None
+        );
+        assert_eq!(
+            probe_endpoint(&launch_cfg(Some("wss://vps.example/x"), false, false, 1)),
+            None
+        );
+        assert_eq!(
+            probe_endpoint(&launch_cfg(Some("vps.example:9333"), false, false, 9222)),
+            Some(("vps.example".to_string(), 9333))
+        );
+        assert_eq!(
+            probe_endpoint(&launch_cfg(Some("vps.example"), false, false, 9222)),
+            Some(("vps.example".to_string(), 9222))
+        );
+        assert_eq!(
+            probe_endpoint(&launch_cfg(None, true, false, 9333)),
+            Some(("127.0.0.1".to_string(), 9333))
+        );
+        assert_eq!(
+            probe_endpoint(&launch_cfg(None, false, false, 9222)),
+            Some(("127.0.0.1".to_string(), 9222))
+        );
+    }
+
+    #[test]
+    fn activate_before_attach_is_remembered_and_starts_cast_on_attach() {
+        let (mut conn, mut out_rx, _ev_rx) = test_conn();
+        conn.activate("t1");
+        assert_eq!(conn.active.as_deref(), Some("t1"));
+        assert!(drain(&mut out_rx).is_empty());
+
+        conn.on_target_created(&json!({
+            "targetId": "t1",
+            "type": "page",
+            "url": "https://a.test",
+            "title": "A"
+        }));
+        let sent = drain(&mut out_rx);
+        assert!(
+            sent.iter()
+                .any(|m| m.contains("Target.attachToTarget") && m.contains("t1"))
+        );
+
+        conn.on_attached("t1".to_string(), &json!({ "sessionId": "s1" }));
+        let sent = drain(&mut out_rx);
+        assert!(
+            sent.iter()
+                .any(|m| m.contains("Page.startScreencast") && m.contains("\"sessionId\":\"s1\""))
+        );
+    }
+
+    #[test]
+    fn reconnect_startup_reattaches_without_navigating_or_creating() {
+        let (mut conn, mut out_rx, ev_rx) = test_conn();
+        conn.on_startup(
+            Some("https://start.test"),
+            true,
+            &json!({ "targetInfos": [
+                { "targetId": "t1", "type": "page", "url": "https://a.test", "title": "A" },
+                { "targetId": "w1", "type": "worker", "url": "https://a.test/w.js", "title": "" }
+            ] }),
+        );
+        let sent = drain(&mut out_rx);
+        assert!(
+            sent.iter()
+                .any(|m| m.contains("Target.attachToTarget") && m.contains("t1"))
+        );
+        assert!(!sent.iter().any(|m| m.contains("w1")));
+        assert!(!sent.iter().any(|m| m.contains("Target.createTarget")));
+        assert!(!sent.iter().any(|m| m.contains("Page.navigate")));
+        match ev_rx.try_recv() {
+            Ok(Event::TargetCreated { id, .. }) => assert_eq!(id, "t1"),
+            other => panic!("expected TargetCreated for t1, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn reconnect_startup_with_no_pages_sends_nothing() {
+        let (mut conn, mut out_rx, _ev_rx) = test_conn();
+        conn.on_startup(
+            Some("https://start.test"),
+            true,
+            &json!({ "targetInfos": [] }),
+        );
+        assert!(drain(&mut out_rx).is_empty());
+    }
+
+    #[test]
+    fn first_startup_navigates_existing_page_after_attach() {
+        let (mut conn, mut out_rx, _ev_rx) = test_conn();
+        conn.on_startup(
+            Some("https://start.test"),
+            false,
+            &json!({ "targetInfos": [
+                { "targetId": "t1", "type": "page", "url": "about:blank", "title": "" }
+            ] }),
+        );
+        let sent = drain(&mut out_rx);
+        assert!(sent.iter().any(|m| m.contains("Target.attachToTarget")));
+        assert!(!sent.iter().any(|m| m.contains("Target.createTarget")));
+
+        conn.on_attached("t1".to_string(), &json!({ "sessionId": "s1" }));
+        let sent = drain(&mut out_rx);
+        assert!(
+            sent.iter()
+                .any(|m| m.contains("Page.navigate") && m.contains("https://start.test"))
+        );
+    }
+
+    #[test]
+    fn created_targets_keep_order_for_disconnect_snapshot() {
+        let (mut conn, _out_rx, _ev_rx) = test_conn();
+        conn.on_target_created(&json!({
+            "targetId": "t1", "type": "page", "url": "https://a.test", "title": "A"
+        }));
+        conn.on_target_created(&json!({
+            "targetId": "t2", "type": "page", "url": "https://b.test", "title": "B"
+        }));
+        conn.activate("t2");
+        let saved = snapshot_tabs(&conn.order, &conn.tabs, conn.active.as_deref())
+            .expect("two open tabs must be snapshotted");
+        let urls: Vec<&str> = saved.tabs.iter().map(|t| t.url.as_str()).collect();
+        assert_eq!(urls, vec!["https://a.test", "https://b.test"]);
+        assert_eq!(saved.active_index, Some(1));
+    }
+
+    #[test]
+    fn reconnect_restores_saved_tabs_in_order_and_announces_once() {
+        let (mut conn, mut out_rx, ev_rx) = test_conn();
+        conn.restoring = true;
+        conn.restore = Some(Restore::new(SavedTabs {
+            tabs: vec![
+                SavedTab {
+                    url: "https://a.test".to_string(),
+                    title: "A".to_string(),
+                },
+                SavedTab {
+                    url: "https://b.test".to_string(),
+                    title: "B".to_string(),
+                },
+                SavedTab {
+                    url: "about:blank".to_string(),
+                    title: "".to_string(),
+                },
+            ],
+            active_index: Some(1),
+        }));
+        conn.on_startup(
+            None,
+            true,
+            &json!({ "targetInfos": [
+                { "targetId": "f1", "type": "page", "url": "about:blank", "title": "" }
+            ] }),
+        );
+        let sent = drain(&mut out_rx);
+        assert!(
+            sent.iter()
+                .any(|m| m.contains("Target.attachToTarget") && m.contains("f1"))
+        );
+        assert_eq!(
+            sent.iter()
+                .filter(|m| m.contains("Target.createTarget"))
+                .count(),
+            2
+        );
+        assert!(!sent.iter().any(|m| m.contains("Page.navigate")));
+
+        conn.on_target_created(&json!({
+            "targetId": "n2", "type": "page", "url": "about:blank", "title": ""
+        }));
+        conn.on_target_created(&json!({
+            "targetId": "n3", "type": "page", "url": "about:blank", "title": ""
+        }));
+        assert!(drain(&mut out_rx).is_empty());
+        assert!(matches!(
+            ev_rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ));
+
+        conn.on_response(2, &json!({ "result": { "targetId": "n2" } }), &mut None);
+        conn.on_response(3, &json!({ "result": { "targetId": "n3" } }), &mut None);
+        conn.on_response(1, &json!({ "result": { "sessionId": "s1" } }), &mut None);
+        conn.on_response(4, &json!({ "result": { "sessionId": "s2" } }), &mut None);
+        assert!(matches!(
+            ev_rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ));
+        conn.on_response(5, &json!({ "result": { "sessionId": "s3" } }), &mut None);
+
+        match ev_rx.try_recv() {
+            Ok(Event::TabsRestored { tabs, active }) => {
+                let ids: Vec<&str> = tabs.iter().map(|t| t.id.as_str()).collect();
+                assert_eq!(ids, vec!["f1", "n2", "n3"]);
+                assert_eq!(active.as_deref(), Some("n2"));
+            }
+            other => panic!("expected TabsRestored, got {other:?}"),
+        }
+        assert!(!conn.restoring);
+        assert!(conn.restore.is_none());
+        assert_eq!(conn.order, vec!["f1", "n2", "n3"]);
+        assert_eq!(conn.active.as_deref(), Some("n2"));
+        assert_eq!(conn.tabs.len(), 3);
+
+        let sent = drain(&mut out_rx);
+        let joined = sent.join("\n");
+        assert!(joined.contains("Page.navigate") && joined.contains("https://a.test"));
+        assert!(joined.contains("Page.navigate") && joined.contains("https://b.test"));
+        assert!(
+            sent.iter()
+                .any(|m| m.contains("Page.enable") && m.contains("s2"))
+        );
+    }
+
+    #[test]
+    fn first_startup_creates_target_when_no_pages_exist() {
+        let (mut conn, mut out_rx, _ev_rx) = test_conn();
+        conn.on_startup(
+            Some("https://start.test"),
+            false,
+            &json!({ "targetInfos": [] }),
+        );
+        let sent = drain(&mut out_rx);
+        assert!(
+            sent.iter()
+                .any(|m| m.contains("Target.createTarget") && m.contains("https://start.test"))
+        );
+    }
 }

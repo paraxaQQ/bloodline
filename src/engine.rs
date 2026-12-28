@@ -8,6 +8,7 @@ use serde_json::Value;
 
 pub struct LaunchConfig {
     pub connect: Option<String>,
+    pub tunnel: Option<Vec<String>>,
     pub engine: Option<Vec<String>>,
     pub port: u16,
     pub profile_dir: PathBuf,
@@ -45,8 +46,12 @@ pub fn default_engine_command(port: u16, profile: &Path) -> Vec<String> {
 }
 
 pub fn start_engine(cmd: &[String]) -> Result<Child, String> {
+    start_process(cmd, "engine")
+}
+
+pub fn start_process(cmd: &[String], what: &str) -> Result<Child, String> {
     let Some(program) = cmd.first() else {
-        return Err("empty engine command".to_string());
+        return Err(format!("empty {what} command"));
     };
     Command::new(program)
         .args(&cmd[1..])
@@ -54,7 +59,7 @@ pub fn start_engine(cmd: &[String]) -> Result<Child, String> {
         .stdout(Stdio::null())
         .stderr(Stdio::inherit())
         .spawn()
-        .map_err(|e| format!("cannot start engine '{program}': {e}"))
+        .map_err(|e| format!("cannot start {what} '{program}': {e}"))
 }
 
 pub fn wait_for_ws(host: &str, port: u16, timeout: Duration) -> Result<String, String> {
@@ -148,4 +153,26 @@ fn http_get(host: &str, port: u16, path: &str) -> Result<Value, String> {
 
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn start_process_rejects_empty_command() {
+        let err = start_process(&[], "tunnel").expect_err("empty command must fail");
+        assert_eq!(err, "empty tunnel command");
+    }
+
+    #[test]
+    fn default_engine_command_has_port_and_profile() {
+        let cmd = default_engine_command(9333, Path::new("/tmp/profile"));
+        assert_eq!(cmd[0], "blood-browser");
+        assert!(cmd.windows(2).any(|w| w[0] == "--port" && w[1] == "9333"));
+        assert!(
+            cmd.windows(2)
+                .any(|w| w[0] == "--user-data-dir" && w[1] == "/tmp/profile")
+        );
+    }
 }

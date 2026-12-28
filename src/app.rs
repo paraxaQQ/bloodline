@@ -187,6 +187,9 @@ impl App {
     }
 
     fn new_tab(&mut self, ctx: &egui::Context, url: String, focus_omnibox: bool) {
+        if !self.connected {
+            return;
+        }
         self.pending_activate = true;
         self.pending_focus_omnibox = focus_omnibox;
         self.send(Cmd::NewTab { url });
@@ -202,6 +205,9 @@ impl App {
     }
 
     fn navigate_input(&mut self, ctx: &egui::Context, input: &str) {
+        if !self.connected {
+            return;
+        }
         let url = normalize_input(input);
         self.omnibox = url.clone();
         match self.active.clone() {
@@ -311,30 +317,31 @@ impl App {
         if ctrl_h {
             self.show_side_panel = !self.show_side_panel;
         }
-        if ctrl_f {
+        let online = self.connected;
+        if online && ctrl_f {
             self.find.open = true;
             ctx.memory_mut(|m| m.request_focus(self.find_id));
         }
         if esc_find {
             self.close_find(ctx);
         }
-        if ctrl_t {
+        if online && ctrl_t {
             self.new_tab(ctx, "about:blank".to_string(), true);
         }
-        if ctrl_w {
+        if online && ctrl_w {
             if let Some(id) = self.active.clone() {
                 self.close_tab(&id);
             }
         }
-        if ctrl_r || f5 {
+        if online && (ctrl_r || f5) {
             self.reload_active();
         }
-        if alt_left {
+        if online && alt_left {
             if let Some(tab) = self.active.clone() {
                 self.send(Cmd::Back { tab });
             }
         }
-        if alt_right {
+        if online && alt_right {
             if let Some(tab) = self.active.clone() {
                 self.send(Cmd::Forward { tab });
             }
@@ -360,9 +367,23 @@ impl App {
         while let Ok(ev) = self.rx.try_recv() {
             match ev {
                 CdpEvent::Status(s) => {
+                    let was_connected = self.connected;
                     self.connected = s.starts_with("connected");
                     if self.connected {
                         self.last_error = None;
+                        if !was_connected {
+                            self.last_viewport = None;
+                            self.buttons = 0;
+                            self.copy_tag = None;
+                            self.find.tag = None;
+                            if let Some(tab) = self.active.clone() {
+                                self.send(Cmd::Activate { tab });
+                            }
+                        }
+                    } else if was_connected {
+                        self.buttons = 0;
+                        self.copy_tag = None;
+                        self.find.tag = None;
                     }
                     self.status = s;
                 }
@@ -406,6 +427,38 @@ impl App {
                             };
                         self.pending_focus_omnibox = false;
                         self.activate_tab(ctx, &id, !focus_omnibox);
+                    }
+                }
+                CdpEvent::TabsRestored { tabs, active } => {
+                    let prior_zooms: Vec<f32> = self.tabs.iter().map(|t| t.zoom).collect();
+                    let restored: Vec<Tab> = tabs
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, rt)| Tab {
+                            id: rt.id,
+                            title: rt.title,
+                            url: rt.url,
+                            tex: None,
+                            css_w: 0.0,
+                            css_h: 0.0,
+                            zoom: prior_zooms.get(i).copied().unwrap_or(1.0),
+                            hist_index: 0,
+                            hist_len: 0,
+                        })
+                        .collect();
+                    self.tabs = restored;
+                    self.active = active
+                        .filter(|id| self.tabs.iter().any(|t| &t.id == id))
+                        .or_else(|| self.tabs.first().map(|t| t.id.clone()));
+                    self.last_viewport = None;
+                    self.buttons = 0;
+                    self.pending_activate = false;
+                    self.pending_focus_omnibox = false;
+                    if let Some(tab) = self.active.clone() {
+                        if let Some(t) = self.tabs.iter().find(|t| t.id == tab) {
+                            self.omnibox = t.url.clone();
+                        }
+                        self.send(Cmd::Activate { tab });
                     }
                 }
                 CdpEvent::TargetUpdated { id, url, title } => {
@@ -548,6 +601,9 @@ impl App {
     }
 
     fn handle_page_input(&mut self, ctx: &egui::Context, rect: Rect) {
+        if !self.connected {
+            return;
+        }
         let Some(tab_id) = self.active.clone() else {
             return;
         };
