@@ -383,32 +383,33 @@ fn paint_glyph(painter: &egui::Painter, rect: Rect, glyph: Glyph, color: Color32
             ));
         }
         Glyph::Reload => {
-            let radius = r * 0.95;
-            let start = -0.35_f32;
-            let end = 5.50_f32;
-            let steps = 24;
+            let radius = r * 0.98;
+            let start = -0.48_f32;
+            let end = 5.18_f32;
+            let steps = 26;
             let mut points = Vec::with_capacity(steps + 1);
             for i in 0..=steps {
                 let a = start + (end - start) * i as f32 / steps as f32;
                 points.push(pos2(c.x + radius * a.cos(), c.y + radius * a.sin()));
             }
-            painter.add(egui::Shape::line(points, stroke));
+            painter.add(egui::Shape::line(points, Stroke::new(1.8, color)));
             let tip = pos2(c.x + radius * end.cos(), c.y + radius * end.sin());
             let tx = -end.sin();
             let ty = end.cos();
-            let len = r * 0.58;
-            let wing = r * 0.44;
+            let len = r * 0.78;
+            let wing = r * 0.5;
             let bx = tip.x - tx * len;
             let by = tip.y - ty * len;
             let px = -ty;
             let py = tx;
-            painter.add(egui::Shape::line(
+            painter.add(egui::Shape::convex_polygon(
                 vec![
-                    pos2(bx + px * wing, by + py * wing),
                     tip,
+                    pos2(bx + px * wing, by + py * wing),
                     pos2(bx - px * wing, by - py * wing),
                 ],
-                stroke,
+                color,
+                Stroke::NONE,
             ));
         }
         Glyph::Stop => {
@@ -2659,24 +2660,29 @@ impl eframe::App for App {
                                         egui::Layout::left_to_right(egui::Align::Center),
                                         |ui| {
                                             ui.spacing_mut().item_spacing = egui::vec2(8.0, 0.0);
-                                            if let Some((label, color)) =
-                                                active_url.as_deref().and_then(security_label)
-                                            {
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        egui::RichText::new(label)
-                                                            .size(13.0)
-                                                            .color(color),
+                                            let row_left = ui.max_rect().left();
+                                            let sec = active_url
+                                                .as_deref()
+                                                .and_then(security_label);
+                                            let sec_font = egui::FontId::proportional(13.0);
+                                            if let Some((label, color)) = sec {
+                                                let w = ui
+                                                    .painter()
+                                                    .layout_no_wrap(
+                                                        label.to_string(),
+                                                        sec_font.clone(),
+                                                        color,
                                                     )
-                                                    .selectable(false),
-                                                );
+                                                    .size()
+                                                    .x;
+                                                ui.add_space(w + 8.0);
                                             }
                                             let resp = ui.add(
                                                 egui::TextEdit::singleline(&mut omnibox)
                                                     .id(omnibox_id)
                                                     .frame(egui::Frame::NONE)
                                                     .margin(Margin::same(0))
-                                                    .font(egui::FontId::proportional(13.0))
+                                                    .font(sec_font.clone())
                                                     .text_color(COLOR_TEXT)
                                                     .desired_width(f32::INFINITY)
                                                     .hint_text(
@@ -2686,6 +2692,15 @@ impl eframe::App for App {
                                                         .color(COLOR_MUTED),
                                                     ),
                                             );
+                                            if let Some((label, color)) = sec {
+                                                ui.painter().text(
+                                                    pos2(row_left, resp.rect.center().y),
+                                                    egui::Align2::LEFT_CENTER,
+                                                    label,
+                                                    sec_font.clone(),
+                                                    color,
+                                                );
+                                            }
                                             if resp.lost_focus()
                                                 && ui.input(|i| i.key_pressed(Key::Enter))
                                             {
