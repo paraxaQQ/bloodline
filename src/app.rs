@@ -17,6 +17,7 @@ const LINE_PX: f32 = 53.0;
 const NOTICE_DURATION: Duration = Duration::from_secs(2);
 const COPY_OVERLAY_DURATION: Duration = Duration::from_millis(1100);
 const TAB_LABEL_CHARS: usize = 22;
+const MAX_CLEAR_ORIGINS: usize = 200;
 const FOCUS_RING_COLOR: Color32 = Color32::from_rgb(0x1a, 0x73, 0xe8);
 // #5b7cf0 at 107/255 alpha, stored premultiplied so it can be a const
 const COPY_OVERLAY_COLOR: Color32 = Color32::from_rgba_premultiplied(38, 52, 101, 107);
@@ -885,6 +886,7 @@ impl App {
             return;
         }
         let find_open = self.find.open;
+        let find_focused = find_open && ctx.memory(|m| m.has_focus(self.find_id));
         let (
             ctrl_l,
             ctrl_shift_t,
@@ -898,6 +900,8 @@ impl App {
             alt_right,
             ctrl_tab,
             esc_find,
+            find_prev,
+            find_enter,
             ctrl_equals,
             ctrl_plus,
             ctrl_minus,
@@ -917,6 +921,8 @@ impl App {
                 i.consume_key(Modifiers::ALT, Key::ArrowRight),
                 i.consume_key(Modifiers::CTRL, Key::Tab),
                 find_open && i.consume_key(Modifiers::NONE, Key::Escape),
+                find_focused && i.consume_key(Modifiers::SHIFT, Key::Enter),
+                find_focused && i.consume_key(Modifiers::NONE, Key::Enter),
                 i.consume_key(Modifiers::CTRL, Key::Equals),
                 i.consume_key(Modifiers::CTRL, Key::Plus),
                 i.consume_key(Modifiers::CTRL, Key::Minus),
@@ -937,6 +943,9 @@ impl App {
         }
         if esc_find {
             self.close_find(ctx);
+        }
+        if find_enter || find_prev {
+            self.run_find(if find_prev { -1 } else { 1 });
         }
         if ctrl_shift_t {
             self.reopen_closed_tab(ctx);
@@ -1219,15 +1228,7 @@ impl App {
                             self.find.status = "find failed".to_string();
                             self.last_error = Some(format!("find failed: {e}"));
                         } else {
-                            let s = value.as_str().unwrap_or("0 0");
-                            let mut it = s.split_whitespace();
-                            let i: i64 = it.next().and_then(|x| x.parse().ok()).unwrap_or(0);
-                            let n: i64 = it.next().and_then(|x| x.parse().ok()).unwrap_or(0);
-                            self.find.status = if n == 0 {
-                                "no matches".to_string()
-                            } else {
-                                format!("{i} of {n}")
-                            };
+                            self.find.status = parse_find_status(value.as_str().unwrap_or("0 0"));
                         }
                     } else {
                         let hit = if error.is_none() {
@@ -1364,6 +1365,19 @@ impl App {
                 CdpEvent::DialogClosed => {
                     self.dialog = None;
                     self.pending_dialog_tabs.clear();
+                }
+                CdpEvent::BrowsingDataCleared { origins, error } => {
+                    if let Some(e) = error {
+                        self.last_error = Some(format!("clear browsing data failed: {e}"));
+                    } else {
+                        let text = if origins > 0 {
+                            "cookies and site data cleared"
+                        } else {
+                            "cookies cleared"
+                        };
+                        self.notice = Some((text.to_string(), Instant::now()));
+                        ctx.request_repaint_after(NOTICE_DURATION);
+                    }
                 }
                 CdpEvent::Error(msg) => {
                     self.last_error = Some(msg);
@@ -1911,13 +1925,13 @@ impl eframe::App for App {
         });
 
         if self.show_side_panel {
-            let bookmark_items: Vec<(String, String)> = self
+            let mut bookmark_items: Vec<(String, String)> = self
                 .store
                 .bookmarks
                 .iter()
                 .map(|b| (b.title.clone(), b.url.clone()))
                 .collect();
-            let history_items: Vec<(String, String)> = self
+            let mut history_items: Vec<(String, String)> = self
                 .store
                 .history
                 .iter()
@@ -1925,7 +1939,7 @@ impl eframe::App for App {
                 .take(300)
                 .map(|e| (e.title.clone(), e.url.clone()))
                 .collect();
-            let downloads: Vec<(String, String, String)> = self
+            let mut downloads: Vec<(String, String, String)> = self
                 .downloads
                 .iter()
                 .rev()
@@ -1937,12 +1951,51 @@ impl eframe::App for App {
                     )
                 })
                 .collect();
+            let origins = collect_origins(
+                self.store.history.iter().rev().map(|e| e.url.as_str()),
+                self.tabs.iter().map(|t| t.url.as_str()),
+            );
+            let connected = self.connected;
             let mut open_url: Option<String> = None;
             egui::Panel::right("history")
                 .resizable(false)
                 .default_size(330.0)
                 .show(root, |ui| {
                     ui.add_space(6.0);
+                    ui.strong("clear browsing data");
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .add_enabled_ui(connected, |ui| {
+                                ui.small_button("clear cookies and site data")
+                            })
+                            .inner
+                            .clicked()
+                        {
+                            self.send(Cmd::ClearBrowsingData {
+                                origins: origins.clone(),
+                            });
+                        }
+                        if ui.small_button("clear history").clicked() {
+                            self.store.clear_history();
+                            history_items.clear();
+                            self.notice = Some(("history cleared".to_string(), Instant::now()));
+                            ui.ctx().request_repaint_after(NOTICE_DURATION);
+                        }
+                        if ui.small_button("clear downloads").clicked() {
+                            self.store.clear_downloads();
+                            self.downloads.clear();
+                            downloads.clear();
+                            self.notice = Some(("downloads cleared".to_string(), Instant::now()));
+                            ui.ctx().request_repaint_after(NOTICE_DURATION);
+                        }
+                        if ui.small_button("clear bookmarks").clicked() {
+                            self.store.clear_bookmarks();
+                            bookmark_items.clear();
+                            self.notice = Some(("bookmarks cleared".to_string(), Instant::now()));
+                            ui.ctx().request_repaint_after(NOTICE_DURATION);
+                        }
+                    });
+                    ui.separator();
                     ui.strong("downloads");
                     if downloads.is_empty() {
                         ui.add(egui::Label::new(
@@ -2161,20 +2214,17 @@ impl eframe::App for App {
                             if resp.changed() {
                                 changed = true;
                             }
-                            if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                                step = if ui.input(|i| i.modifiers.shift) {
-                                    -1
-                                } else {
-                                    1
-                                };
-                                ui.memory_mut(|m| m.request_focus(find_id));
-                            }
-                            ui.label(egui::RichText::new(&self.find.status).size(12.0));
+                            ui.add_sized(
+                                [72.0, 18.0],
+                                egui::Label::new(egui::RichText::new(&self.find.status).size(12.0)),
+                            );
                             if ui.small_button("<").clicked() {
                                 step = -1;
+                                ui.memory_mut(|m| m.request_focus(find_id));
                             }
                             if ui.small_button(">").clicked() {
                                 step = 1;
+                                ui.memory_mut(|m| m.request_focus(find_id));
                             }
                             if ui.small_button("x").clicked() {
                                 close_find = true;
@@ -2182,7 +2232,10 @@ impl eframe::App for App {
                         });
                     });
                 });
-            if changed || step != 0 {
+            if changed && step == 0 {
+                self.find.status.clear();
+                self.run_find(1);
+            } else if changed || step != 0 {
                 self.run_find(if step != 0 { step } else { 1 });
             }
             if close_find {
@@ -2504,6 +2557,50 @@ fn truncate_chars(s: &str, max: usize) -> String {
         out.push_str("...");
     }
     out
+}
+
+fn site_origin(url: &str) -> Option<String> {
+    for scheme in ["http://", "https://"] {
+        if let Some(rest) = url.strip_prefix(scheme) {
+            let authority = rest.split(['/', '?', '#']).next()?;
+            let host = authority.rsplit('@').next()?;
+            if host.is_empty() {
+                return None;
+            }
+            return Some(format!("{scheme}{}", host.to_ascii_lowercase()));
+        }
+    }
+    None
+}
+
+fn collect_origins<'a>(
+    history_urls: impl Iterator<Item = &'a str>,
+    tab_urls: impl Iterator<Item = &'a str>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for url in tab_urls.chain(history_urls) {
+        if let Some(origin) = site_origin(url)
+            && !out.contains(&origin)
+        {
+            out.push(origin);
+            if out.len() >= MAX_CLEAR_ORIGINS {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn parse_find_status(raw: &str) -> String {
+    let mut it = raw.split_whitespace();
+    let i: i64 = it.next().and_then(|x| x.parse().ok()).unwrap_or(0);
+    let n: i64 = it.next().and_then(|x| x.parse().ok()).unwrap_or(0);
+    if n <= 0 {
+        "no matches".to_string()
+    } else {
+        let i = i.clamp(1, n);
+        format!("{i} of {n}")
+    }
 }
 
 fn find_script(query: &str, direction: i32) -> String {
@@ -3482,5 +3579,80 @@ mod tests {
         assert_eq!(security_label("http://127.0.0.1:8765/").map(|x| x.0), Some("not secure"));
         assert_eq!(security_label("about:blank"), None);
         assert_eq!(security_label(""), None);
+    }
+
+    #[test]
+    fn site_origin_extracts_http_origin_and_skips_other_schemes() {
+        use super::site_origin;
+        assert_eq!(
+            site_origin("https://example.com/a?b#c").as_deref(),
+            Some("https://example.com")
+        );
+        assert_eq!(
+            site_origin("http://127.0.0.1:8765/static").as_deref(),
+            Some("http://127.0.0.1:8765")
+        );
+        assert_eq!(
+            site_origin("https://user:pass@Example.COM:8443/x").as_deref(),
+            Some("https://example.com:8443")
+        );
+        assert_eq!(site_origin("about:blank"), None);
+        assert_eq!(site_origin("file:///c:/x"), None);
+        assert_eq!(site_origin("https:///x"), None);
+        assert_eq!(site_origin(""), None);
+    }
+
+    #[test]
+    fn collect_origins_prioritizes_tabs_dedupes_and_caps() {
+        use super::{MAX_CLEAR_ORIGINS, collect_origins};
+        let origins = collect_origins(
+            [
+                "https://history.example/a",
+                "https://dup.example/one",
+                "about:blank",
+            ]
+            .into_iter(),
+            [
+                "https://tab.example/x",
+                "https://dup.example/two",
+                "https://history.example/b",
+            ]
+            .into_iter(),
+        );
+        assert_eq!(
+            origins,
+            vec![
+                "https://tab.example",
+                "https://dup.example",
+                "https://history.example"
+            ]
+        );
+        let many: Vec<String> = (0..MAX_CLEAR_ORIGINS + 5)
+            .map(|i| format!("https://{i}.example/"))
+            .collect();
+        let urls: Vec<&str> = many.iter().map(String::as_str).collect();
+        let capped = collect_origins(std::iter::empty(), urls.iter().copied());
+        assert_eq!(capped.len(), MAX_CLEAR_ORIGINS);
+        assert_eq!(capped[0], "https://0.example");
+    }
+
+    #[test]
+    fn find_status_formats_counts_and_clears() {
+        use super::parse_find_status;
+        assert_eq!(parse_find_status("1 5"), "1 of 5");
+        assert_eq!(parse_find_status(" 3   12 "), "3 of 12");
+        assert_eq!(parse_find_status("0 0"), "no matches");
+        assert_eq!(parse_find_status(""), "no matches");
+        assert_eq!(parse_find_status("junk"), "no matches");
+        assert_eq!(parse_find_status("0 5"), "1 of 5");
+        assert_eq!(parse_find_status("9 5"), "5 of 5");
+    }
+
+    #[test]
+    fn find_script_escapes_query_and_keeps_direction() {
+        use super::find_script;
+        let script = find_script("a\"b\nc", -1);
+        assert!(script.contains(r#"const q = "a\"b\nc";"#));
+        assert!(script.contains("-1 > 0"));
     }
 }
