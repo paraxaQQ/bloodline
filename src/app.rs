@@ -384,9 +384,9 @@ fn paint_glyph(painter: &egui::Painter, rect: Rect, glyph: Glyph, color: Color32
         }
         Glyph::Reload => {
             let radius = r * 0.95;
-            let start = -1.15_f32;
-            let end = 4.85_f32;
-            let steps = 22;
+            let start = -0.35_f32;
+            let end = 5.50_f32;
+            let steps = 24;
             let mut points = Vec::with_capacity(steps + 1);
             for i in 0..=steps {
                 let a = start + (end - start) * i as f32 / steps as f32;
@@ -396,8 +396,8 @@ fn paint_glyph(painter: &egui::Painter, rect: Rect, glyph: Glyph, color: Color32
             let tip = pos2(c.x + radius * end.cos(), c.y + radius * end.sin());
             let tx = -end.sin();
             let ty = end.cos();
-            let len = r * 0.95;
-            let wing = r * 0.62;
+            let len = r * 0.58;
+            let wing = r * 0.44;
             let bx = tip.x - tx * len;
             let by = tip.y - ty * len;
             let px = -ty;
@@ -2441,7 +2441,7 @@ impl eframe::App for App {
                         left: 6,
                         right: 6,
                         top: 5,
-                        bottom: 0,
+                        bottom: 4,
                     }),
             )
             .show(root, |ui| {
@@ -2565,12 +2565,13 @@ impl eframe::App for App {
                         left: 8,
                         right: 8,
                         top: 6,
-                        bottom: 7,
+                        bottom: 6,
                     }),
             )
             .show(root, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(4.0, 0.0);
+                    ui.set_min_height(30.0);
                     if icon_button(
                         ui,
                         Glyph::Back,
@@ -2644,47 +2645,54 @@ impl eframe::App for App {
                             egui::Frame::new()
                                 .fill(COLOR_OMNIBOX)
                                 .stroke(Stroke::new(1.0, Color32::from_rgb(0x33, 0x36, 0x3d)))
-                                .corner_radius(16.0)
+                                .corner_radius(15.0)
                                 .inner_margin(Margin {
                                     left: 12,
                                     right: 10,
-                                    top: 4,
-                                    bottom: 4,
+                                    top: 0,
+                                    bottom: 0,
                                 })
                                 .show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing = egui::vec2(8.0, 0.0);
-                                        if let Some((label, color)) =
-                                            active_url.as_deref().and_then(security_label)
-                                        {
-                                            ui.add(
-                                                egui::Label::new(
-                                                    egui::RichText::new(label)
-                                                        .size(11.0)
-                                                        .color(color),
-                                                )
-                                                .selectable(false),
-                                            );
-                                        }
-                                        let resp = ui.add(
-                                            egui::TextEdit::singleline(&mut omnibox)
-                                                .id(omnibox_id)
-                                                .frame(egui::Frame::NONE)
-                                                .desired_width(f32::INFINITY)
-                                                .hint_text(
-                                                    egui::RichText::new(
-                                                        "search or enter address",
+                                    let inner_w = ui.available_width();
+                                    ui.allocate_ui_with_layout(
+                                        egui::vec2(inner_w, 28.0),
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            ui.spacing_mut().item_spacing = egui::vec2(8.0, 0.0);
+                                            if let Some((label, color)) =
+                                                active_url.as_deref().and_then(security_label)
+                                            {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(label)
+                                                            .size(13.0)
+                                                            .color(color),
                                                     )
-                                                    .color(COLOR_MUTED),
-                                                ),
-                                        );
-                                        if resp.lost_focus()
-                                            && ui.input(|i| i.key_pressed(Key::Enter))
-                                        {
-                                            navigate_input = Some(omnibox.clone());
-                                        }
-                                    });
+                                                    .selectable(false),
+                                                );
+                                            }
+                                            let resp = ui.add(
+                                                egui::TextEdit::singleline(&mut omnibox)
+                                                    .id(omnibox_id)
+                                                    .frame(egui::Frame::NONE)
+                                                    .margin(Margin::same(0))
+                                                    .font(egui::FontId::proportional(13.0))
+                                                    .text_color(COLOR_TEXT)
+                                                    .desired_width(f32::INFINITY)
+                                                    .hint_text(
+                                                        egui::RichText::new(
+                                                            "search or enter address",
+                                                        )
+                                                        .color(COLOR_MUTED),
+                                                    ),
+                                            );
+                                            if resp.lost_focus()
+                                                && ui.input(|i| i.key_pressed(Key::Enter))
+                                            {
+                                                navigate_input = Some(omnibox.clone());
+                                            }
+                                        },
+                                    );
                                 });
                         },
                     );
