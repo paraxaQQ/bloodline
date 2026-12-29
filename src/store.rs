@@ -119,6 +119,30 @@ impl Store {
         }
     }
 
+    pub fn clear_history(&mut self) -> bool {
+        let had = !self.history.is_empty();
+        self.history.clear();
+        self.history_dirty = false;
+        write_history(&self.dir.join("history.json"), &self.history);
+        had
+    }
+
+    pub fn clear_bookmarks(&mut self) -> bool {
+        let had = !self.bookmarks.is_empty();
+        self.bookmarks.clear();
+        self.bookmarks_dirty = false;
+        write_bookmarks(&self.dir.join("bookmarks.json"), &self.bookmarks);
+        had
+    }
+
+    pub fn clear_downloads(&mut self) -> bool {
+        let had = !self.downloads.is_empty();
+        self.downloads.clear();
+        self.downloads_dirty = false;
+        write_downloads(&self.dir.join("downloads.json"), &self.downloads);
+        had
+    }
+
     pub fn record_download(
         &mut self,
         filename: &str,
@@ -753,6 +777,64 @@ mod tests {
         let store = Store::open(dir.clone());
         assert!(store.downloads.is_empty());
         assert!(dir.join("downloads.json.bak").exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn clear_history_empties_list_and_writes_file() {
+        let dir = temp_dir("history-clear");
+        let mut store = Store::open(dir.clone());
+        assert!(!store.clear_history());
+        store.record("https://example.com/", "Example");
+        store.add_bookmark("https://example.com/", "Example");
+        store.record_download("a.txt", "/tmp/a.txt", 10, 10, "completed");
+        store.flush();
+        assert!(store.clear_history());
+        assert!(store.history.is_empty());
+        assert!(!store.clear_history());
+        let saved: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(dir.join("history.json")).unwrap()).unwrap();
+        assert_eq!(saved["version"], 1);
+        assert!(saved["history"].as_array().unwrap().is_empty());
+        assert!(!dir.join("history.json.tmp").exists());
+        let reloaded = Store::open(dir.clone());
+        assert!(reloaded.history.is_empty());
+        assert_eq!(reloaded.bookmarks.len(), 1);
+        assert_eq!(reloaded.downloads.len(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn clear_bookmarks_empties_list_and_writes_file() {
+        let dir = temp_dir("bookmarks-clear");
+        let mut store = Store::open(dir.clone());
+        assert!(!store.clear_bookmarks());
+        store.add_bookmark("https://example.com/", "Example");
+        assert!(store.clear_bookmarks());
+        assert!(store.bookmarks.is_empty());
+        assert!(!store.clear_bookmarks());
+        let saved: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(dir.join("bookmarks.json")).unwrap()).unwrap();
+        assert_eq!(saved["version"], 1);
+        assert!(saved["bookmarks"].as_array().unwrap().is_empty());
+        assert!(Store::open(dir.clone()).bookmarks.is_empty());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn clear_downloads_empties_list_and_writes_file() {
+        let dir = temp_dir("downloads-clear");
+        let mut store = Store::open(dir.clone());
+        assert!(!store.clear_downloads());
+        store.record_download("a.txt", "/tmp/a.txt", 10, 10, "completed");
+        assert!(store.clear_downloads());
+        assert!(store.downloads.is_empty());
+        assert!(!store.clear_downloads());
+        let saved: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(dir.join("downloads.json")).unwrap()).unwrap();
+        assert_eq!(saved["version"], 1);
+        assert!(saved["downloads"].as_array().unwrap().is_empty());
+        assert!(Store::open(dir.clone()).downloads.is_empty());
         fs::remove_dir_all(dir).unwrap();
     }
 }
