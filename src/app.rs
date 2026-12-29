@@ -13,7 +13,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use crate::cdp::{Cmd, Event as CdpEvent, TabId};
 use crate::nav::normalize_input;
 use crate::perf::{PerfCounter, Usage, format_usage};
-use crate::store::{SessionState, SessionTab, Store};
+use crate::store::{Bookmark, HistoryEntry, SessionState, SessionTab, Store};
 
 const LINE_PX: f32 = 53.0;
 const NOTICE_DURATION: Duration = Duration::from_secs(2);
@@ -472,6 +472,258 @@ fn icon_button(
         resp
     } else {
         resp.on_hover_text(tooltip)
+    }
+}
+
+fn is_landing_url(url: &str) -> bool {
+    url.is_empty() || url == "about:blank"
+}
+
+fn display_url(url: &str) -> String {
+    if is_landing_url(url) {
+        String::new()
+    } else {
+        url.to_string()
+    }
+}
+
+struct LandingCard {
+    title: String,
+    url: String,
+    host: String,
+    favicon: Option<TextureHandle>,
+}
+
+fn landing_cards(
+    bookmarks: &[Bookmark],
+    history: &[HistoryEntry],
+    favicons: &FaviconCache,
+    max: usize,
+) -> Vec<LandingCard> {
+    let mut cards: Vec<LandingCard> = Vec::new();
+    let mut origins: Vec<String> = Vec::new();
+    let mut push = |title: &str, url: &str| {
+        if cards.len() >= max || !is_http_url(url) {
+            return;
+        }
+        let origin = site_origin(url).unwrap_or_else(|| url.to_string());
+        if origins.contains(&origin) {
+            return;
+        }
+        let title = if title.is_empty() {
+            url.to_string()
+        } else {
+            title.to_string()
+        };
+        let host = origin
+            .split("://")
+            .nth(1)
+            .unwrap_or(origin.as_str())
+            .to_string();
+        let favicon = favicons.get(&origin).flatten();
+        cards.push(LandingCard {
+            title,
+            url: url.to_string(),
+            host,
+            favicon,
+        });
+        origins.push(origin);
+    };
+    for b in bookmarks {
+        push(&b.title, &b.url);
+    }
+    for h in history.iter().rev() {
+        push(&h.title, &h.url);
+    }
+    cards
+}
+
+fn render_landing(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    query: &mut String,
+    search_id: egui::Id,
+    cards: &[LandingCard],
+    navigate: &mut Option<String>,
+) {
+    let width = (rect.width() - 48.0).clamp(280.0, 620.0);
+    let max_rect = Rect::from_center_size(rect.center(), egui::vec2(width, rect.height()));
+    let mut submit = false;
+    ui.scope_builder(egui::UiBuilder::new().max_rect(max_rect), |ui| {
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space((rect.height() * 0.16).clamp(32.0, 130.0));
+                    ui.label(
+                        egui::RichText::new("bloodline")
+                            .size(36.0)
+                            .color(COLOR_TEXT),
+                    );
+                    ui.add_space(20.0);
+                    let search_w = width.min(560.0);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(search_w, 46.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            egui::Frame::new()
+                                .fill(COLOR_OMNIBOX)
+                                .stroke(Stroke::new(1.0, COLOR_BORDER))
+                                .corner_radius(23.0)
+                                .inner_margin(Margin {
+                                    left: 18,
+                                    right: 18,
+                                    top: 0,
+                                    bottom: 0,
+                                })
+                                .show(ui, |ui| {
+                                    let inner_w = ui.available_width();
+                                    ui.allocate_ui_with_layout(
+                                        egui::vec2(inner_w, 44.0),
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            let resp = ui.add(
+                                                egui::TextEdit::singleline(query)
+                                                    .id(search_id)
+                                                    .frame(egui::Frame::NONE)
+                                                    .margin(Margin::same(0))
+                                                    .font(egui::FontId::proportional(16.0))
+                                                    .text_color(COLOR_TEXT)
+                                                    .desired_width(f32::INFINITY)
+                                                    .hint_text(
+                                                        egui::RichText::new(
+                                                            "search or enter address",
+                                                        )
+                                                        .color(COLOR_MUTED),
+                                                    ),
+                                            );
+                                            if resp.lost_focus()
+                                                && ui.input(|i| i.key_pressed(Key::Enter))
+                                            {
+                                                submit = true;
+                                            }
+                                        },
+                                    );
+                                });
+                        },
+                    );
+                    if !cards.is_empty() {
+                        ui.add_space(30.0);
+                        ui.label(
+                            egui::RichText::new("shortcuts")
+                                .size(11.5)
+                                .color(COLOR_MUTED),
+                        );
+                        ui.add_space(10.0);
+                        let cols = if search_w < 420.0 { 2 } else { 3 };
+                        let gap = 10.0;
+                        let card_w = (search_w - gap * (cols as f32 - 1.0)) / cols as f32;
+                        egui::Grid::new("landing-shortcuts")
+                            .num_columns(cols)
+                            .spacing([gap, gap])
+                            .show(ui, |ui| {
+                                for (i, card) in cards.iter().enumerate() {
+                                    let (card_rect, resp) = ui.allocate_exact_size(
+                                        egui::vec2(card_w, 56.0),
+                                        egui::Sense::click(),
+                                    );
+                                    let hovered = resp.hovered();
+                                    let painter = ui.painter();
+                                    let bg = if hovered {
+                                        Color32::from_rgb(0x2a, 0x2e, 0x34)
+                                    } else {
+                                        Color32::from_rgb(0x21, 0x24, 0x29)
+                                    };
+                                    painter.rect_filled(card_rect, 10.0, bg);
+                                    painter.rect_stroke(
+                                        card_rect,
+                                        10.0,
+                                        Stroke::new(1.0, Color32::from_rgb(0x2f, 0x33, 0x3a)),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                    let icon_rect = Rect::from_center_size(
+                                        pos2(card_rect.left() + 27.0, card_rect.center().y),
+                                        egui::vec2(20.0, 20.0),
+                                    );
+                                    if let Some(tex) = &card.favicon {
+                                        painter.image(
+                                            tex.id(),
+                                            icon_rect,
+                                            Rect::from_min_max(
+                                                pos2(0.0, 0.0),
+                                                pos2(1.0, 1.0),
+                                            ),
+                                            Color32::WHITE,
+                                        );
+                                    } else {
+                                        painter.circle_filled(
+                                            icon_rect.center(),
+                                            10.0,
+                                            Color32::from_rgb(0x33, 0x38, 0x40),
+                                        );
+                                        let letter = card
+                                            .title
+                                            .chars()
+                                            .find(|c| c.is_alphanumeric())
+                                            .unwrap_or('?')
+                                            .to_ascii_uppercase()
+                                            .to_string();
+                                        painter.text(
+                                            icon_rect.center(),
+                                            egui::Align2::CENTER_CENTER,
+                                            letter,
+                                            egui::FontId::proportional(11.0),
+                                            COLOR_MUTED,
+                                        );
+                                    }
+                                    let title_x = card_rect.left() + 48.0;
+                                    let max_text_w =
+                                        (card_rect.right() - 10.0 - title_x).max(20.0);
+                                    let title_g = fit_galley(
+                                        ui,
+                                        &card.title,
+                                        &egui::FontId::proportional(13.0),
+                                        COLOR_TEXT,
+                                        max_text_w,
+                                    );
+                                    let host_g = fit_galley(
+                                        ui,
+                                        &card.host,
+                                        &egui::FontId::proportional(11.0),
+                                        COLOR_MUTED,
+                                        max_text_w,
+                                    );
+                                    let center_y = card_rect.center().y;
+                                    painter.galley(
+                                        pos2(title_x, center_y - 13.0),
+                                        title_g,
+                                        COLOR_TEXT,
+                                    );
+                                    painter.galley(
+                                        pos2(title_x, center_y + 2.0),
+                                        host_g,
+                                        COLOR_MUTED,
+                                    );
+                                    let resp = resp
+                                        .on_hover_cursor(CursorIcon::PointingHand)
+                                        .on_hover_text(card.url.clone());
+                                    if resp.clicked() {
+                                        *navigate = Some(card.url.clone());
+                                    }
+                                    if (i + 1) % cols == 0 {
+                                        ui.end_row();
+                                    }
+                                }
+                            });
+                    }
+                });
+            });
+    });
+    if submit {
+        if !query.trim().is_empty() {
+            *navigate = Some(query.trim().to_string());
+        }
+        query.clear();
     }
 }
 
@@ -1011,6 +1263,7 @@ pub struct App {
     perf_shown: Option<Usage>,
     menu_open: bool,
     icons: Icons,
+    landing_query: String,
 }
 
 impl App {
@@ -1089,6 +1342,7 @@ impl App {
             perf_shown: None,
             menu_open: false,
             icons,
+            landing_query: String::new(),
         }
     }
 
@@ -1318,13 +1572,18 @@ impl App {
         self.active = Some(id.to_string());
         self.last_viewport = None;
         self.buttons = 0;
+        let landing = self
+            .tabs
+            .iter()
+            .find(|t| t.id == id)
+            .is_some_and(|t| is_landing_url(&t.url) && t.load_error.is_none() && !t.loading);
         if let Some(t) = self.tabs.iter().find(|t| t.id == id) {
-            self.omnibox = t.url.clone();
+            self.omnibox = display_url(&t.url);
         }
         self.send(Cmd::Activate {
             tab: id.to_string(),
         });
-        if focus_page {
+        if focus_page && !landing {
             ctx.memory_mut(|m| m.request_focus(self.page_id));
         } else {
             ctx.memory_mut(|m| m.request_focus(self.omnibox_id));
@@ -1334,6 +1593,9 @@ impl App {
     fn new_tab(&mut self, ctx: &egui::Context, url: String, focus_omnibox: bool) {
         if !self.connected {
             return;
+        }
+        if is_landing_url(&url) {
+            self.landing_query.clear();
         }
         self.pending_activate = true;
         self.pending_focus_omnibox = focus_omnibox;
@@ -1741,7 +2003,7 @@ impl App {
                     self.pending_focus_omnibox = false;
                     if let Some(tab) = self.active.clone() {
                         if let Some(t) = self.tabs.iter().find(|t| t.id == tab) {
-                            self.omnibox = t.url.clone();
+                            self.omnibox = display_url(&t.url);
                         }
                         self.send(Cmd::Activate { tab });
                     }
@@ -1774,7 +2036,7 @@ impl App {
                     if self.active.as_deref() == Some(id.as_str())
                         && !ctx.memory(|m| m.has_focus(self.omnibox_id))
                     {
-                        self.omnibox = url;
+                        self.omnibox = display_url(&url);
                     }
                     self.sync_favicon(&id, navigated);
                 }
@@ -1971,7 +2233,7 @@ impl App {
                     if self.active.as_deref() == Some(id.as_str()) {
                         self.invalidate_copy();
                         if !ctx.memory(|m| m.has_focus(self.omnibox_id)) {
-                            self.omnibox = url;
+                            self.omnibox = display_url(&url);
                         }
                     }
                 }
@@ -2044,6 +2306,9 @@ impl App {
         let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id) else {
             return;
         };
+        if is_landing_url(&tab.url) && tab.load_error.is_none() && !tab.loading {
+            return;
+        }
         let menu_open = self.context_menu.is_some();
         let css_w = if tab.css_w > 0.0 {
             tab.css_w
@@ -2290,6 +2555,12 @@ impl eframe::App for App {
             return;
         }
         if !self.connected || self.active.is_none() {
+            return;
+        }
+        if self
+            .active_tab()
+            .is_some_and(|t| is_landing_url(&t.url) && t.load_error.is_none() && !t.loading)
+        {
             return;
         }
         let taken = take_page_tab_events(&mut raw_input.events);
@@ -3022,6 +3293,18 @@ impl eframe::App for App {
             }
         }
 
+        let landing_active = self.connected
+            && self
+                .active_tab()
+                .is_some_and(|t| is_landing_url(&t.url) && t.load_error.is_none() && !t.loading);
+        let shortcuts = if landing_active {
+            landing_cards(&self.store.bookmarks, &self.store.history, &self.favicons, 6)
+        } else {
+            Vec::new()
+        };
+        let mut landing_query = std::mem::take(&mut self.landing_query);
+        let landing_id = egui::Id::unique("bloodline-landing-search");
+        let mut landing_navigate: Option<String> = None;
         let copy_overlay = self
             .copy_overlay
             .as_ref()
@@ -3038,7 +3321,16 @@ impl eframe::App for App {
                 .as_ref()
                 .and_then(|id| self.tabs.iter().find(|t| &t.id == id))
             {
-                if let Some(err) = &tab.load_error {
+                if landing_active {
+                    render_landing(
+                        ui,
+                        rect,
+                        &mut landing_query,
+                        landing_id,
+                        &shortcuts,
+                        &mut landing_navigate,
+                    );
+                } else if let Some(err) = &tab.load_error {
                     painter.rect_filled(rect, 0.0, Color32::from_rgb(0x1d, 0x1f, 0x23));
                     painter.text(
                         pos2(rect.center().x, rect.center().y - 34.0),
@@ -3126,6 +3418,10 @@ impl eframe::App for App {
             rect
         });
         let rect = central.inner;
+        self.landing_query = landing_query;
+        if let Some(input) = landing_navigate.take() {
+            self.navigate_input(ctx, &input);
+        }
 
         if self.find.open {
             let find_id = self.find_id;
@@ -3446,7 +3742,9 @@ impl eframe::App for App {
         let title = self
             .active_tab()
             .map(|t| {
-                if t.title.is_empty() {
+                if is_landing_url(&t.url) && t.title.is_empty() {
+                    String::new()
+                } else if t.title.is_empty() {
                     t.url.clone()
                 } else {
                     t.title.clone()
@@ -3588,7 +3886,9 @@ fn find_script(query: &str, direction: i32) -> String {
 }
 
 fn tab_label(tab: &Tab) -> String {
-    let raw = if !tab.title.is_empty() {
+    let raw = if is_landing_url(&tab.url) && tab.title.is_empty() || tab.title == "about:blank" {
+        "new tab"
+    } else if !tab.title.is_empty() {
         tab.title.as_str()
     } else if !tab.url.is_empty() {
         tab.url.as_str()
@@ -4537,6 +4837,54 @@ mod tests {
             assert_eq!(image.resolution(), [64, 64]);
             assert!(image.pixels().iter().any(|p| p.a() > 0));
         }
+    }
+
+    #[test]
+    fn landing_page_url_detection() {
+        use super::{display_url, is_landing_url};
+        assert!(is_landing_url(""));
+        assert!(is_landing_url("about:blank"));
+        assert!(!is_landing_url("https://example.com/"));
+        assert_eq!(display_url("about:blank"), "");
+        assert_eq!(display_url("https://example.com/"), "https://example.com/");
+    }
+
+    #[test]
+    fn landing_shortcuts_prefer_bookmarks_and_dedupe_origins() {
+        use super::{FaviconCache, landing_cards};
+        use crate::store::{Bookmark, HistoryEntry};
+        let bookmarks = vec![Bookmark {
+            url: "https://a.example/one".to_string(),
+            title: "A".to_string(),
+            added_ms: 1,
+        }];
+        let history = vec![
+            HistoryEntry {
+                url: "https://old.example/".to_string(),
+                title: "Old".to_string(),
+                visited_ms: 1,
+            },
+            HistoryEntry {
+                url: "https://a.example/two".to_string(),
+                title: "A two".to_string(),
+                visited_ms: 2,
+            },
+            HistoryEntry {
+                url: "https://b.example/".to_string(),
+                title: "B".to_string(),
+                visited_ms: 3,
+            },
+        ];
+        let cards = landing_cards(&bookmarks, &history, &FaviconCache::new(), 6);
+        let urls: Vec<&str> = cards.iter().map(|c| c.url.as_str()).collect();
+        assert_eq!(
+            urls,
+            vec!["https://a.example/one", "https://b.example/", "https://old.example/"]
+        );
+        assert_eq!(cards[0].host, "a.example");
+        assert_eq!(cards[1].title, "B");
+        let capped = landing_cards(&bookmarks, &history, &FaviconCache::new(), 1);
+        assert_eq!(capped.len(), 1);
     }
 
     #[test]

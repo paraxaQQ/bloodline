@@ -4,7 +4,7 @@ a lightweight desktop browser shell in rust around [blood-browser](https://blood
 
 ## what works
 
-- window, tab strip, omnibox, back / forward / reload / stop; popups and target=_blank open as tabs
+- window, tab strip, omnibox, back / forward / reload / stop; popups and target=_blank open as tabs; new tabs show a landing page with search plus bookmark and recent-page shortcuts instead of about:blank
 - tab favicons to the left of the tab title (declared `link[rel~="icon"]` / `shortcut icon` / `apple-touch-icon`, falling back to `/favicon.ico`; plain text when none loads), cached per origin
 - live viewport frames from `Page.startScreencast`, decoded off the ui thread
 - mouse, wheel, keyboard and text input forwarded through `Input.*`; clicking the page or tabbing from the omnibox keeps page keyboard focus, so typing, space, Backspace, Enter, Tab / Shift+Tab traversal with a visible focus outline on page controls (including pages that reset outlines and controls inside open shadow roots), Shift+arrows selection, ctrl+a, ctrl+c (page or input selection, with a short blue highlight over the copied text and a copied notice in the status bar) and ctrl+v work without clicking again
