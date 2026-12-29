@@ -10,14 +10,329 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::cdp::{Cmd, Event as CdpEvent, TabId};
 use crate::nav::normalize_input;
+use crate::perf::{PerfCounter, Usage, format_usage};
 use crate::store::{SessionState, SessionTab, Store};
 
 const LINE_PX: f32 = 53.0;
+const NOTICE_DURATION: Duration = Duration::from_secs(2);
+const COPY_OVERLAY_DURATION: Duration = Duration::from_millis(1100);
 const TAB_LABEL_CHARS: usize = 22;
+const FOCUS_RING_COLOR: Color32 = Color32::from_rgb(0x1a, 0x73, 0xe8);
+// #5b7cf0 at 107/255 alpha, stored premultiplied so it can be a const
+const COPY_OVERLAY_COLOR: Color32 = Color32::from_rgba_premultiplied(38, 52, 101, 107);
 const ZOOM_STEPS: [f32; 13] = [
     0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0,
 ];
-const COPY_SELECTION_SCRIPT: &str = "String(window.getSelection())";
+const COPY_SELECTION_SCRIPT: &str = r#"(() => {
+  try {
+    const box = (r) => [r.x, r.y, r.width, r.height];
+    const visible = (r) => r && r.width > 0 && r.height > 0;
+    const sel = window.getSelection ? window.getSelection() : null;
+    let text = sel ? String(sel) : '';
+    let rects = [];
+    try {
+      if (sel && sel.rangeCount > 0) {
+        const range = sel.getRangeAt(0);
+        const list = range.getClientRects ? range.getClientRects() : [];
+        for (let i = 0; i < list.length; i++) {
+          if (visible(list[i])) rects.push(box(list[i]));
+        }
+      }
+    } catch (_) {}
+    const el = document.activeElement;
+    const tag = el && el.tagName ? el.tagName : '';
+    try {
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') {
+        if (!text) {
+          if (tag === 'SELECT') {
+            text = Array.from(el.selectedOptions || []).map((o) => o.text).join('\n');
+          } else if (typeof el.selectionStart === 'number' && typeof el.selectionEnd === 'number' && el.selectionEnd > el.selectionStart) {
+            text = String(el.value || '').slice(el.selectionStart, el.selectionEnd);
+          }
+        }
+        if (!rects.length && text) {
+          const cr = el.getBoundingClientRect();
+          if (visible(cr)) {
+            const cs = window.getComputedStyle ? window.getComputedStyle(el) : null;
+            const num = (v) => { const n = parseFloat(v); return isFinite(n) ? n : 0; };
+            const bl = cs ? num(cs.borderLeftWidth) : 0;
+            const br = cs ? num(cs.borderRightWidth) : 0;
+            const bt = cs ? num(cs.borderTopWidth) : 0;
+            const bb = cs ? num(cs.borderBottomWidth) : 0;
+            const pl = cs ? num(cs.paddingLeft) : 0;
+            const pr = cs ? num(cs.paddingRight) : 0;
+            const pt = cs ? num(cs.paddingTop) : 0;
+            const pb = cs ? num(cs.paddingBottom) : 0;
+            let rect = null;
+            if (tag === 'INPUT' || tag === 'TEXTAREA') {
+              try {
+                const value = String(el.value || '');
+                const start = typeof el.selectionStart === 'number' ? el.selectionStart : 0;
+                const end = typeof el.selectionEnd === 'number' && el.selectionEnd > start ? el.selectionEnd : value.length;
+                const singleLine = tag === 'INPUT' || (value.indexOf('\n') < 0 && el.scrollWidth <= el.clientWidth + 1);
+                const canvas = document.createElement('canvas');
+                const g = canvas.getContext ? canvas.getContext('2d') : null;
+                if (singleLine && g && cs) {
+                  g.font = [cs.fontStyle, cs.fontVariant, cs.fontWeight, cs.fontSize, cs.fontFamily].join(' ');
+                  const before = g.measureText(value.slice(0, start)).width;
+                  const chosen = g.measureText(value.slice(start, end)).width;
+                  const fontSize = num(cs.fontSize) || 14;
+                  let lineHeight = num(cs.lineHeight);
+                  if (!(lineHeight > 0)) lineHeight = fontSize * 1.2;
+                  const contentH = Math.max(1, cr.height - bt - bb - pt - pb);
+                  const lineH = Math.min(Math.max(fontSize, lineHeight), contentH);
+                  const left = cr.left + bl + pl;
+                  const right = cr.right - br - pr;
+                  const x = left + before - (el.scrollLeft || 0);
+                  const y = cr.top + bt + pt + Math.max(0, (contentH - lineH) / 2);
+                  if (isFinite(before) && isFinite(chosen) && chosen > 0 && x >= left - 0.5 && x + chosen <= right + 0.5) {
+                    const x0 = Math.max(x, left);
+                    rect = [x0, y, Math.max(1, Math.min(x + chosen, right) - x0), lineH];
+                  }
+                }
+              } catch (_) {}
+            }
+            if (!rect) {
+              rect = [
+                cr.left + bl + pl,
+                cr.top + bt + pt,
+                Math.max(1, cr.width - bl - br - pl - pr),
+                Math.max(1, cr.height - bt - bb - pt - pb),
+              ];
+            }
+            rects.push(rect);
+          }
+        }
+      }
+    } catch (_) {}
+    if (!text) return JSON.stringify({ text: '', rects: [] });
+    return JSON.stringify({ text: text, rects: rects });
+  } catch (e) {
+    return JSON.stringify({ text: '', rects: [] });
+  }
+})()"#;
+const BLUR_ACTIVE_SCRIPT: &str = "(() => { const a = document.activeElement; if (a && a !== document.body && typeof a.blur === 'function') a.blur(); return ''; })()";
+
+fn link_hit_script(x: f32, y: f32) -> String {
+    format!(
+        r#"(() => {{ const el = document.elementFromPoint({x}, {y}); if (!el || !el.closest) return ''; const a = el.closest('a[href]'); if (!a || !a.href) return ''; const list = Array.from(a.getClientRects ? a.getClientRects() : []); const src = list.length ? list : [a.getBoundingClientRect()]; const rects = src.filter((r) => r && r.width > 0 && r.height > 0).map((r) => [r.x, r.y, r.width, r.height]); return JSON.stringify({{ href: a.href, rects: rects }}); }})()"#
+    )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MenuEntry {
+    Back,
+    Reload,
+    CopyLink,
+    OpenLink,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MenuNav {
+    Next,
+    Prev,
+    First,
+    Last,
+}
+
+fn menu_enabled_entries(can_back: bool, can_reload: bool, link: Option<&str>) -> Vec<MenuEntry> {
+    let mut out = Vec::new();
+    if can_back {
+        out.push(MenuEntry::Back);
+    }
+    if can_reload {
+        out.push(MenuEntry::Reload);
+    }
+    if let Some(href) = link {
+        out.push(MenuEntry::CopyLink);
+        if is_http_url(href) {
+            out.push(MenuEntry::OpenLink);
+        }
+    }
+    out
+}
+
+fn clamp_menu_focus(current: Option<MenuEntry>, enabled: &[MenuEntry]) -> Option<MenuEntry> {
+    match current {
+        Some(entry) if enabled.contains(&entry) => Some(entry),
+        _ => enabled.first().copied(),
+    }
+}
+
+fn menu_focus_step(
+    current: Option<MenuEntry>,
+    enabled: &[MenuEntry],
+    nav: MenuNav,
+) -> Option<MenuEntry> {
+    if enabled.is_empty() {
+        return None;
+    }
+    match nav {
+        MenuNav::First => Some(enabled[0]),
+        MenuNav::Last => enabled.last().copied(),
+        MenuNav::Next => match current.and_then(|c| enabled.iter().position(|e| *e == c)) {
+            Some(i) => Some(enabled[(i + 1) % enabled.len()]),
+            None => Some(enabled[0]),
+        },
+        MenuNav::Prev => match current.and_then(|c| enabled.iter().position(|e| *e == c)) {
+            Some(i) => Some(enabled[(i + enabled.len() - 1) % enabled.len()]),
+            None => enabled.last().copied(),
+        },
+    }
+}
+
+fn cycle_focus_id(
+    current: Option<egui::Id>,
+    items: &[egui::Id],
+    backwards: bool,
+) -> Option<egui::Id> {
+    if items.is_empty() {
+        return None;
+    }
+    let pos = current.and_then(|c| items.iter().position(|id| *id == c));
+    let idx = match pos {
+        Some(i) if backwards => (i + items.len() - 1) % items.len(),
+        Some(i) => (i + 1) % items.len(),
+        None if backwards => items.len() - 1,
+        None => 0,
+    };
+    Some(items[idx])
+}
+
+fn draw_focus_ring(painter: &egui::Painter, rect: Rect) {
+    painter.rect_stroke(
+        rect.expand(1.5),
+        3.0,
+        egui::Stroke::new(2.0, FOCUS_RING_COLOR),
+        egui::StrokeKind::Middle,
+    );
+}
+
+fn parse_rects(value: Option<&Value>) -> Vec<[f32; 4]> {
+    let Some(items) = value.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            let coords = item.as_array()?;
+            if coords.len() != 4 {
+                return None;
+            }
+            let mut out = [0.0f32; 4];
+            for (slot, coord) in out.iter_mut().zip(coords) {
+                *slot = coord.as_f64()? as f32;
+                if !slot.is_finite() {
+                    return None;
+                }
+            }
+            (out[2] > 0.0 && out[3] > 0.0).then_some(out)
+        })
+        .collect()
+}
+
+#[derive(Debug, PartialEq)]
+struct CopyPayload {
+    text: String,
+    rects: Vec<[f32; 4]>,
+}
+
+fn parse_copy_payload(raw: &str) -> CopyPayload {
+    match serde_json::from_str::<Value>(raw) {
+        Ok(Value::Object(map)) => match map.get("text").and_then(Value::as_str) {
+            Some(text) => CopyPayload {
+                text: text.to_string(),
+                rects: if text.is_empty() {
+                    Vec::new()
+                } else {
+                    parse_rects(map.get("rects"))
+                },
+            },
+            None => CopyPayload {
+                text: String::new(),
+                rects: Vec::new(),
+            },
+        },
+        // an old plain-string probe or malformed payload copies the raw selection as before
+        _ => CopyPayload {
+            text: raw.to_string(),
+            rects: Vec::new(),
+        },
+    }
+}
+
+fn parse_link_hit(raw: &str) -> Option<(String, Vec<[f32; 4]>)> {
+    let value = serde_json::from_str::<Value>(raw).ok()?;
+    let href = value
+        .get("href")?
+        .as_str()
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    Some((href, parse_rects(value.get("rects"))))
+}
+
+fn css_rect_to_screen(r: [f32; 4], rect: Rect, css_w: f32, css_h: f32) -> Option<Rect> {
+    if css_w <= 0.0 || css_h <= 0.0 || rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return None;
+    }
+    if !r.iter().all(|v| v.is_finite()) || r[2] <= 0.0 || r[3] <= 0.0 {
+        return None;
+    }
+    let sx = rect.width() / css_w;
+    let sy = rect.height() / css_h;
+    let min = pos2(rect.min.x + r[0] * sx, rect.min.y + r[1] * sy);
+    let max = pos2(min.x + r[2] * sx, min.y + r[3] * sy);
+    Some(Rect::from_min_max(min, max))
+}
+
+/// Removes plain Tab presses before egui sees them: egui's own focus navigation would otherwise walk
+/// invisible chrome widgets, or drop the page on the first Tab that enters it.
+fn take_page_tab_events(events: &mut Vec<Event>) -> Vec<(Modifiers, bool)> {
+    let mut taken = Vec::new();
+    events.retain(|ev| match ev {
+        Event::Key {
+            key: Key::Tab,
+            pressed: true,
+            modifiers,
+            repeat,
+            ..
+        } if !modifiers.ctrl && !modifiers.alt && !modifiers.command => {
+            taken.push((*modifiers, *repeat));
+            false
+        }
+        _ => true,
+    });
+    taken
+}
+
+/// Clears the visible menu and any in-flight link probe, so a late probe result cannot reopen it.
+fn reset_context_menu(menu: &mut Option<ContextMenu>, probe: &mut Option<(u64, Pos2)>) {
+    *menu = None;
+    *probe = None;
+}
+
+/// Opens a menu for a probe result only when that exact probe is still the pending one.
+fn ctx_probe_result(
+    probe: &mut Option<(u64, Pos2)>,
+    tag: u64,
+    link: Option<String>,
+    link_rects: Vec<[f32; 4]>,
+    enabled: &[MenuEntry],
+) -> Option<ContextMenu> {
+    match *probe {
+        Some((pending, pos)) if pending == tag => {
+            *probe = None;
+            Some(ContextMenu {
+                pos,
+                link,
+                link_rects,
+                rect: Rect::NOTHING,
+                focused: enabled.first().copied(),
+            })
+        }
+        _ => None,
+    }
+}
 const FIND_CLEAR_SCRIPT: &str = "(() => { window.__blf = null; const s = window.getSelection(); if (s) s.removeAllRanges(); return ''; })()";
 
 struct DownloadItem {
@@ -62,6 +377,170 @@ struct ClosedTab {
     zoom: f32,
 }
 
+struct ContextMenu {
+    pos: Pos2,
+    link: Option<String>,
+    link_rects: Vec<[f32; 4]>,
+    rect: Rect,
+    focused: Option<MenuEntry>,
+}
+
+struct CopyOverlay {
+    tab: TabId,
+    rects: Vec<[f32; 4]>,
+    until: Instant,
+}
+
+struct DialogPass {
+    action: Option<(bool, Option<String>)>,
+    #[cfg(test)]
+    controls: Vec<egui::Id>,
+}
+
+enum MenuAction {
+    Back,
+    Reload,
+    CopyLink(String),
+    OpenLink(String),
+}
+
+fn dialog_pass(
+    ctx: &egui::Context,
+    dialog: &mut DialogState,
+    pending_tabs: &[Modifiers],
+) -> DialogPass {
+    let (esc, enter) = ctx.input(|i| (i.key_pressed(Key::Escape), i.key_pressed(Key::Enter)));
+    let mut action: Option<(bool, Option<String>)> = None;
+    let mut controls: Vec<egui::Id> = Vec::new();
+    egui::Modal::new(egui::Id::unique("bloodline-dialog")).show(ctx, |ui| {
+        ui.set_max_width(440.0);
+        let title = match dialog.kind.as_str() {
+            "confirm" => "Confirm",
+            "prompt" => "Prompt",
+            "beforeunload" => "Leave site?",
+            _ => "Alert",
+        };
+        ui.heading(title);
+        ui.add_space(8.0);
+        if dialog.kind == "beforeunload" {
+            ui.label(if dialog.message.is_empty() {
+                "Leave this page?".to_string()
+            } else {
+                dialog.message.clone()
+            });
+        } else if !dialog.message.is_empty() {
+            ui.label(&dialog.message);
+        }
+        ui.add_space(8.0);
+        let mut initial_target: Option<egui::Id> = None;
+        if dialog.kind == "prompt" {
+            let resp =
+                ui.add(egui::TextEdit::singleline(&mut dialog.input).desired_width(f32::INFINITY));
+            controls.push(resp.id);
+            initial_target = Some(resp.id);
+            ui.add_space(8.0);
+        }
+        let mut default_button: Option<egui::Id> = None;
+        ui.horizontal(|ui| {
+            let add_button = |ui: &mut egui::Ui, controls: &mut Vec<egui::Id>, label: &str| {
+                let resp = ui.button(label);
+                controls.push(resp.id);
+                if resp.has_focus() {
+                    draw_focus_ring(ui.painter(), resp.rect);
+                }
+                resp
+            };
+            match dialog.kind.as_str() {
+                "alert" => {
+                    let ok = add_button(ui, &mut controls, "OK");
+                    default_button = Some(ok.id);
+                    if ok.clicked() {
+                        action = Some((true, None));
+                    }
+                }
+                "beforeunload" => {
+                    let leave = add_button(ui, &mut controls, "Leave");
+                    let stay = add_button(ui, &mut controls, "Stay");
+                    default_button = Some(stay.id);
+                    if leave.clicked() {
+                        action = Some((true, None));
+                    }
+                    if stay.clicked() {
+                        action = Some((false, None));
+                    }
+                }
+                "prompt" => {
+                    let ok = add_button(ui, &mut controls, "OK");
+                    let cancel = add_button(ui, &mut controls, "Cancel");
+                    if ok.clicked() {
+                        action = Some((true, Some(dialog.input.clone())));
+                    }
+                    if cancel.clicked() {
+                        action = Some((false, None));
+                    }
+                }
+                _ => {
+                    let ok = add_button(ui, &mut controls, "OK");
+                    let cancel = add_button(ui, &mut controls, "Cancel");
+                    default_button = Some(cancel.id);
+                    if ok.clicked() {
+                        action = Some((true, None));
+                    }
+                    if cancel.clicked() {
+                        action = Some((false, None));
+                    }
+                }
+            }
+        });
+        if !dialog.focus_init {
+            // prompt keeps its text input; alert defaults to OK, confirm to Cancel, beforeunload to Stay
+            if let Some(id) = initial_target.or(default_button) {
+                ui.ctx().memory_mut(|m| m.request_focus(id));
+            }
+            dialog.focus_init = true;
+        }
+    });
+    if action.is_none() && (enter || esc) {
+        action = match dialog.kind.as_str() {
+            "alert" => Some((true, None)),
+            "prompt" if enter => Some((true, Some(dialog.input.clone()))),
+            _ => Some((false, None)),
+        };
+    }
+    if action.is_none() {
+        let before = ctx.memory(|m| m.focused());
+        let mut target = before;
+        for modifiers in pending_tabs {
+            target = cycle_focus_id(target, &controls, modifiers.shift);
+        }
+        if target != before
+            && let Some(id) = target
+        {
+            ctx.memory_mut(|m| m.request_focus(id));
+        }
+    }
+    if let Some(focused) = ctx.memory(|m| m.focused())
+        && controls.contains(&focused)
+    {
+        ctx.memory_mut(|m| {
+            m.set_focus_lock_filter(
+                focused,
+                egui::EventFilter {
+                    tab: true,
+                    horizontal_arrows: true,
+                    vertical_arrows: true,
+                    escape: true,
+                },
+            );
+        });
+    }
+    DialogPass {
+        action,
+        #[cfg(test)]
+        controls,
+    }
+}
+
 pub struct App {
     tx: UnboundedSender<Cmd>,
     rx: Receiver<CdpEvent>,
@@ -89,13 +568,23 @@ pub struct App {
     downloads: Vec<DownloadItem>,
     find: FindState,
     next_eval_tag: u64,
-    copy_tag: Option<u64>,
+    copy_tag: Option<(TabId, u64)>,
+    copy_overlay: Option<CopyOverlay>,
     dialog: Option<DialogState>,
     closed: Vec<ClosedTab>,
     reopen_zoom: Option<f32>,
     restore_zooms: Vec<f32>,
     restore_active: Option<usize>,
     restore_remaining: usize,
+    context_menu: Option<ContextMenu>,
+    ctx_probe: Option<(u64, Pos2)>,
+    pending_page_tabs: Vec<(Modifiers, bool)>,
+    pending_dialog_tabs: Vec<Modifiers>,
+    notice: Option<(String, Instant)>,
+    page_was_focused: bool,
+    refocus_page: bool,
+    perf: PerfCounter,
+    perf_shown: Option<Usage>,
 }
 
 impl App {
@@ -140,12 +629,22 @@ impl App {
             },
             next_eval_tag: 1,
             copy_tag: None,
+            copy_overlay: None,
             dialog: None,
             closed: Vec::new(),
             reopen_zoom: None,
             restore_zooms: Vec::new(),
             restore_active: None,
             restore_remaining: 0,
+            context_menu: None,
+            ctx_probe: None,
+            pending_page_tabs: Vec::new(),
+            pending_dialog_tabs: Vec::new(),
+            notice: None,
+            page_was_focused: false,
+            refocus_page: false,
+            perf: PerfCounter::new(),
+            perf_shown: None,
         }
     }
 
@@ -195,7 +694,18 @@ impl App {
         self.tabs.iter().find(|t| t.id == id)
     }
 
+    fn invalidate_context_menu(&mut self) {
+        reset_context_menu(&mut self.context_menu, &mut self.ctx_probe);
+    }
+
+    fn invalidate_copy(&mut self) {
+        self.copy_tag = None;
+        self.copy_overlay = None;
+    }
+
     fn activate_tab(&mut self, ctx: &egui::Context, id: &str, focus_page: bool) {
+        self.invalidate_context_menu();
+        self.invalidate_copy();
         self.active = Some(id.to_string());
         self.last_viewport = None;
         self.buttons = 0;
@@ -225,6 +735,8 @@ impl App {
     }
 
     fn close_tab(&mut self, id: &str) {
+        self.invalidate_context_menu();
+        self.invalidate_copy();
         if let Some(t) = self.tabs.iter().find(|t| t.id == id)
             && is_http_url(&t.url)
         {
@@ -271,6 +783,8 @@ impl App {
         if !self.connected {
             return;
         }
+        self.invalidate_context_menu();
+        self.invalidate_copy();
         let url = normalize_input(input);
         self.omnibox = url.clone();
         match self.active.clone() {
@@ -300,6 +814,8 @@ impl App {
     }
 
     fn reload_active(&mut self) {
+        self.invalidate_context_menu();
+        self.invalidate_copy();
         if let Some(tab) = self.active.clone() {
             if let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab) {
                 t.load_error = None;
@@ -423,11 +939,15 @@ impl App {
             self.reload_active();
         }
         if online && alt_left {
+            self.invalidate_context_menu();
+            self.invalidate_copy();
             if let Some(tab) = self.active.clone() {
                 self.send(Cmd::Back { tab });
             }
         }
         if online && alt_right {
+            self.invalidate_context_menu();
+            self.invalidate_copy();
             if let Some(tab) = self.active.clone() {
                 self.send(Cmd::Forward { tab });
             }
@@ -460,7 +980,7 @@ impl App {
                         if !was_connected {
                             self.last_viewport = None;
                             self.buttons = 0;
-                            self.copy_tag = None;
+                            self.invalidate_copy();
                             self.find.tag = None;
                             if let Some(tab) = self.active.clone() {
                                 self.send(Cmd::Activate { tab });
@@ -468,9 +988,11 @@ impl App {
                         }
                     } else if was_connected {
                         self.buttons = 0;
-                        self.copy_tag = None;
+                        self.invalidate_copy();
                         self.find.tag = None;
                         self.dialog = None;
+                        self.pending_dialog_tabs.clear();
+                        self.invalidate_context_menu();
                         for t in &mut self.tabs {
                             t.loading = false;
                         }
@@ -554,6 +1076,8 @@ impl App {
                         })
                         .collect();
                     self.dialog = None;
+                    self.pending_dialog_tabs.clear();
+                    self.invalidate_copy();
                     self.restoring = false;
                     self.restore_deadline = None;
                     self.tabs = restored;
@@ -574,6 +1098,11 @@ impl App {
                 CdpEvent::TargetUpdated { id, url, title } => {
                     let placeholder = (url.is_empty() || url == "about:blank")
                         && (title.is_empty() || title == "about:blank");
+                    let navigated = self
+                        .tabs
+                        .iter()
+                        .find(|t| t.id == id)
+                        .is_some_and(|t| t.url != url);
                     let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) else {
                         continue;
                     };
@@ -583,6 +1112,12 @@ impl App {
                     t.url = url.clone();
                     t.title = title.clone();
                     t.load_error = None;
+                    if navigated {
+                        self.invalidate_context_menu();
+                        if self.active.as_deref() == Some(id.as_str()) {
+                            self.invalidate_copy();
+                        }
+                    }
                     self.store.record(&url, &title);
                     self.store.flush();
                     if self.active.as_deref() == Some(id.as_str())
@@ -618,14 +1153,42 @@ impl App {
                     }
                 }
                 CdpEvent::Eval { tag, value, error } => {
-                    if self.copy_tag == Some(tag) {
+                    let copy_for = match &self.copy_tag {
+                        Some((tab, pending)) if *pending == tag => Some(tab.clone()),
+                        _ => None,
+                    };
+                    if let Some(tab) = copy_for {
                         self.copy_tag = None;
+                        self.copy_overlay = None;
                         match (error, value.as_str()) {
                             (Some(e), _) => self.last_error = Some(format!("copy failed: {e}")),
-                            (None, Some(text)) if !text.is_empty() => {
-                                ctx.copy_text(text.to_string())
+                            (None, Some(raw)) => {
+                                let payload = parse_copy_payload(raw);
+                                if payload.text.is_empty() {
+                                    self.notice =
+                                        Some(("nothing selected".to_string(), Instant::now()));
+                                    ctx.request_repaint_after(NOTICE_DURATION);
+                                } else {
+                                    let chars = payload.text.chars().count();
+                                    ctx.copy_text(payload.text);
+                                    self.notice =
+                                        Some((format!("copied {chars} chars"), Instant::now()));
+                                    ctx.request_repaint_after(NOTICE_DURATION);
+                                    if self.active.as_deref() == Some(tab.as_str()) {
+                                        self.copy_overlay = Some(CopyOverlay {
+                                            tab,
+                                            rects: payload.rects,
+                                            until: Instant::now() + COPY_OVERLAY_DURATION,
+                                        });
+                                        ctx.request_repaint_after(COPY_OVERLAY_DURATION);
+                                    }
+                                }
                             }
-                            _ => {}
+                            (None, None) => {
+                                self.notice =
+                                    Some(("nothing selected".to_string(), Instant::now()));
+                                ctx.request_repaint_after(NOTICE_DURATION);
+                            }
                         }
                     } else if self.find.tag == Some(tag) {
                         self.find.tag = None;
@@ -643,9 +1206,39 @@ impl App {
                                 format!("{i} of {n}")
                             };
                         }
+                    } else {
+                        let hit = if error.is_none() {
+                            value
+                                .as_str()
+                                .filter(|s| !s.is_empty())
+                                .and_then(parse_link_hit)
+                        } else {
+                            None
+                        };
+                        let (link, link_rects) = match hit {
+                            Some((href, rects)) => (Some(href), rects),
+                            None => (None, Vec::new()),
+                        };
+                        let can_back = self.active_tab().is_some_and(|t| t.hist_index > 0);
+                        let enabled = menu_enabled_entries(
+                            can_back,
+                            self.connected && self.active.is_some(),
+                            link.as_deref(),
+                        );
+                        // a probe invalidated by a tab switch, navigation, close or dialog has no pending tag left
+                        if let Some(menu) =
+                            ctx_probe_result(&mut self.ctx_probe, tag, link, link_rects, &enabled)
+                            && self.connected
+                        {
+                            self.context_menu = Some(menu);
+                        }
                     }
                 }
                 CdpEvent::TargetDestroyed { id } => {
+                    self.invalidate_context_menu();
+                    if self.active.as_deref() == Some(id.as_str()) {
+                        self.invalidate_copy();
+                    }
                     let Some(pos) = self.tabs.iter().position(|t| t.id == id) else {
                         continue;
                     };
@@ -718,10 +1311,11 @@ impl App {
                         t.loading = false;
                         t.load_error = Some(error);
                     }
-                    if self.active.as_deref() == Some(id.as_str())
-                        && !ctx.memory(|m| m.has_focus(self.omnibox_id))
-                    {
-                        self.omnibox = url;
+                    if self.active.as_deref() == Some(id.as_str()) {
+                        self.invalidate_copy();
+                        if !ctx.memory(|m| m.has_focus(self.omnibox_id)) {
+                            self.omnibox = url;
+                        }
                     }
                 }
                 CdpEvent::Loading { id, loading } => {
@@ -734,6 +1328,9 @@ impl App {
                     message,
                     default_prompt,
                 } => {
+                    self.invalidate_context_menu();
+                    self.invalidate_copy();
+                    self.pending_dialog_tabs.clear();
                     self.dialog = Some(DialogState {
                         kind,
                         message,
@@ -743,6 +1340,7 @@ impl App {
                 }
                 CdpEvent::DialogClosed => {
                     self.dialog = None;
+                    self.pending_dialog_tabs.clear();
                 }
                 CdpEvent::Error(msg) => {
                     self.last_error = Some(msg);
@@ -752,6 +1350,7 @@ impl App {
     }
 
     fn handle_page_input(&mut self, ctx: &egui::Context, rect: Rect) {
+        let pending_tabs = std::mem::take(&mut self.pending_page_tabs);
         if !self.connected || self.dialog.is_some() {
             return;
         }
@@ -761,6 +1360,7 @@ impl App {
         let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id) else {
             return;
         };
+        let menu_open = self.context_menu.is_some();
         let css_w = if tab.css_w > 0.0 {
             tab.css_w
         } else {
@@ -803,10 +1403,18 @@ impl App {
             params,
         };
         let mut cmds: Vec<Cmd> = Vec::new();
+        let mut space_key_sent = false;
+        let menu_rect = self.context_menu.as_ref().map(|m| m.rect);
 
         for ev in &events {
             match ev {
+                // the open context menu owns the keyboard; pointer events still reach the page for dismissal
+                Event::Key { .. } | Event::Text(_) | Event::Copy | Event::Paste(_) if menu_open => {
+                }
                 Event::PointerMoved(pos) => {
+                    if menu_rect.is_some_and(|r| r.contains(*pos)) && self.buttons == 0 {
+                        continue;
+                    }
                     if rect.contains(*pos) || self.buttons != 0 {
                         let (x, y) = to_css(*pos);
                         cmds.push(mouse(json!({
@@ -822,6 +1430,28 @@ impl App {
                     modifiers,
                     ..
                 } => {
+                    if *button == PointerButton::Secondary {
+                        if *pressed
+                            && rect.contains(*pos)
+                            && self.connected
+                            && self.dialog.is_none()
+                        {
+                            let (x, y) = to_css(*pos);
+                            let tag = self.next_eval_tag;
+                            self.next_eval_tag += 1;
+                            reset_context_menu(&mut self.context_menu, &mut self.ctx_probe);
+                            self.ctx_probe = Some((tag, *pos));
+                            cmds.push(Cmd::Eval {
+                                tab: tab_id.clone(),
+                                tag,
+                                script: link_hit_script(x, y),
+                            });
+                        }
+                        continue;
+                    }
+                    if menu_rect.is_some_and(|r| r.contains(*pos)) {
+                        continue;
+                    }
                     let in_page = rect.contains(*pos);
                     if !in_page && self.buttons == 0 {
                         continue;
@@ -873,7 +1503,7 @@ impl App {
                     let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) else {
                         continue;
                     };
-                    if !rect.contains(pos) {
+                    if !rect.contains(pos) || menu_rect.is_some_and(|r| r.contains(pos)) {
                         continue;
                     }
                     let scale = match unit {
@@ -901,6 +1531,9 @@ impl App {
                             cmds.push(key_cmd(&tab_id, "keyUp", &k, *modifiers, false));
                         }
                     } else if let Some(k) = special_key(*key) {
+                        if *key == Key::Space {
+                            space_key_sent = true;
+                        }
                         let kind = if k.text.is_empty() {
                             "rawKeyDown"
                         } else {
@@ -911,7 +1544,8 @@ impl App {
                     }
                 }
                 Event::Text(s) if page_focused => {
-                    if !s.is_empty() {
+                    // the spacebar arrives as Key::Space plus a matching Text(" "); the key event already carries it
+                    if !s.is_empty() && (!space_key_sent || s != " ") {
                         cmds.push(Cmd::Call {
                             tab: tab_id.clone(),
                             method: "Input.insertText",
@@ -922,7 +1556,7 @@ impl App {
                 Event::Copy if page_focused => {
                     let tag = self.next_eval_tag;
                     self.next_eval_tag += 1;
-                    self.copy_tag = Some(tag);
+                    self.copy_tag = Some((tab_id.clone(), tag));
                     cmds.push(Cmd::Eval {
                         tab: tab_id.clone(),
                         tag,
@@ -941,6 +1575,15 @@ impl App {
                 _ => {}
             }
         }
+        if page_focused
+            && !menu_open
+            && let Some(k) = special_key(Key::Tab)
+        {
+            for (mods, repeat) in pending_tabs {
+                cmds.push(key_cmd(&tab_id, "rawKeyDown", &k, mods, repeat));
+                cmds.push(key_cmd(&tab_id, "keyUp", &k, mods, false));
+            }
+        }
         for c in cmds {
             self.send(c);
         }
@@ -948,10 +1591,43 @@ impl App {
 }
 
 impl eframe::App for App {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        self.pending_page_tabs.clear();
+        self.pending_dialog_tabs.clear();
+        if self.context_menu.is_some() {
+            return;
+        }
+        if self.dialog.is_some() {
+            // keep egui's own focus navigation from seeing Tab; the dialog cycles its own controls
+            self.pending_dialog_tabs = take_page_tab_events(&mut raw_input.events)
+                .into_iter()
+                .map(|(mods, _)| mods)
+                .collect();
+            return;
+        }
+        if !self.connected || self.active.is_none() {
+            return;
+        }
+        let taken = take_page_tab_events(&mut raw_input.events);
+        if taken.is_empty() {
+            return;
+        }
+        self.pending_page_tabs = taken;
+        ctx.memory_mut(|m| m.request_focus(self.page_id));
+    }
+
     fn ui(&mut self, root: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = root.ctx().clone();
         let ctx = &ctx;
         self.drain_events(ctx);
+        let dialog_open_at_start = self.dialog.is_some();
+        let refocus_page_after_modal = std::mem::take(&mut self.refocus_page);
+
+        if self.copy_overlay.as_ref().is_some_and(|o| {
+            Instant::now() >= o.until || self.active.as_deref() != Some(o.tab.as_str())
+        }) {
+            self.copy_overlay = None;
+        }
 
         if self.connected && !self.requested_initial {
             self.requested_initial = true;
@@ -1142,6 +1818,18 @@ impl eframe::App for App {
         if let Some(label) = self.active_tab().and_then(|t| zoom_label(t.zoom)) {
             status_line = format!("{status_line} | {label}");
         }
+        if let Some((text, at)) = &self.notice {
+            if at.elapsed() < NOTICE_DURATION {
+                status_line = format!("{status_line} | {text}");
+            }
+        }
+        if self
+            .notice
+            .as_ref()
+            .is_some_and(|(_, at)| at.elapsed() >= NOTICE_DURATION)
+        {
+            self.notice = None;
+        }
         if active_loading && self.connected {
             status_line = format!("{status_line} | loading");
         }
@@ -1150,15 +1838,47 @@ impl eframe::App for App {
         } else {
             Color32::from_rgb(180, 40, 40)
         };
+        self.perf_shown = self.perf.sample();
+        ctx.request_repaint_after(Duration::from_millis(500));
         egui::Panel::bottom("status").show(root, |ui| {
-            ui.add(
-                egui::Label::new(
-                    egui::RichText::new(status_line)
-                        .size(11.0)
-                        .color(status_color),
-                )
-                .truncate(),
-            );
+            let status_font = egui::FontId::proportional(11.0);
+            let perf_text = self.perf_shown.map(format_usage);
+            let perf_w = perf_text.as_ref().map_or(0.0, |text| {
+                ui.painter()
+                    .layout_no_wrap(text.clone(), status_font.clone(), Color32::DARK_GRAY)
+                    .size()
+                    .x
+            });
+            let status_w =
+                (ui.available_width() - perf_w - ui.spacing().item_spacing.x).max(0.0);
+            ui.horizontal(|ui| {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(status_w, ui.available_height()),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(status_line)
+                                    .size(11.0)
+                                    .color(status_color),
+                            )
+                            .truncate(),
+                        );
+                    },
+                );
+                if let Some(text) = perf_text {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(text)
+                                    .font(status_font)
+                                    .color(Color32::DARK_GRAY),
+                            )
+                            .selectable(false),
+                        );
+                    });
+                }
+            });
         });
 
         if self.show_side_panel {
@@ -1288,9 +2008,15 @@ impl eframe::App for App {
             }
         }
 
+        let copy_overlay = self
+            .copy_overlay
+            .as_ref()
+            .map(|o| (o.rects.clone(), o.until));
+        let active_css = self.active_tab().map(|t| (t.css_w, t.css_h));
         let central = egui::CentralPanel::no_frame().show(root, |ui| {
             let rect = ui.available_rect_before_wrap();
-            let _ = ui.allocate_rect(rect, egui::Sense::hover());
+            // a focusable widget registered every pass, so egui's dead-man switch keeps page focus between keystrokes
+            let _ = ui.interact(rect, self.page_id, egui::Sense::click());
             let painter = ui.painter_at(rect);
             painter.rect_filled(rect, 0.0, Color32::WHITE);
             if let Some(tab) = self
@@ -1348,6 +2074,18 @@ impl eframe::App for App {
                         }
                     }
                 }
+            }
+            if let Some((rects, until)) = &copy_overlay {
+                let (raw_w, raw_h) = active_css.unwrap_or((0.0, 0.0));
+                let css_w = if raw_w > 0.0 { raw_w } else { rect.width() };
+                let css_h = if raw_h > 0.0 { raw_h } else { rect.height() };
+                let clipped = painter.with_clip_rect(rect);
+                for r in rects {
+                    if let Some(screen) = css_rect_to_screen(*r, rect, css_w, css_h) {
+                        clipped.rect_filled(screen, 3.0, COPY_OVERLAY_COLOR);
+                    }
+                }
+                ctx.request_repaint_after(until.saturating_duration_since(Instant::now()));
             }
             if !self.connected {
                 painter.rect_filled(rect, 0.0, Color32::from_rgb(252, 250, 248));
@@ -1424,87 +2162,164 @@ impl eframe::App for App {
         }
 
         if self.dialog.is_some() {
-            let (esc, enter) =
-                ctx.input(|i| (i.key_pressed(Key::Escape), i.key_pressed(Key::Enter)));
-            let mut action: Option<(bool, Option<String>)> = None;
-            let dialog = self.dialog.as_mut();
-            egui::Modal::new(egui::Id::unique("bloodline-dialog")).show(ctx, |ui| {
-                let Some(d) = dialog else { return };
-                ui.set_max_width(440.0);
-                let title = match d.kind.as_str() {
-                    "confirm" => "Confirm",
-                    "prompt" => "Prompt",
-                    "beforeunload" => "Leave site?",
-                    _ => "Alert",
-                };
-                ui.heading(title);
-                ui.add_space(8.0);
-                if d.kind == "beforeunload" {
-                    ui.label(if d.message.is_empty() {
-                        "Leave this page?".to_string()
-                    } else {
-                        d.message.clone()
-                    });
-                } else if !d.message.is_empty() {
-                    ui.label(&d.message);
-                }
-                ui.add_space(8.0);
-                if d.kind == "prompt" {
-                    let resp = ui
-                        .add(egui::TextEdit::singleline(&mut d.input).desired_width(f32::INFINITY));
-                    if !d.focus_init {
-                        resp.request_focus();
-                        d.focus_init = true;
-                    }
-                    ui.add_space(8.0);
-                }
-                ui.horizontal(|ui| match d.kind.as_str() {
-                    "alert" => {
-                        if ui.button("OK").clicked() {
-                            action = Some((true, None));
-                        }
-                    }
-                    "beforeunload" => {
-                        if ui.button("Leave").clicked() {
-                            action = Some((true, None));
-                        }
-                        if ui.button("Stay").clicked() {
-                            action = Some((false, None));
-                        }
-                    }
-                    "prompt" => {
-                        if ui.button("OK").clicked() {
-                            action = Some((true, Some(d.input.clone())));
-                        }
-                        if ui.button("Cancel").clicked() {
-                            action = Some((false, None));
-                        }
-                    }
-                    _ => {
-                        if ui.button("OK").clicked() {
-                            action = Some((true, None));
-                        }
-                        if ui.button("Cancel").clicked() {
-                            action = Some((false, None));
-                        }
-                    }
-                });
-            });
-            if action.is_none() && (enter || esc) {
-                action = match self.dialog.as_ref().map(|d| d.kind.as_str()) {
-                    Some("alert") => Some((true, None)),
-                    Some("prompt") if enter => {
-                        Some((true, self.dialog.as_ref().map(|d| d.input.clone())))
-                    }
-                    _ => Some((false, None)),
-                };
-            }
+            let pending_tabs = std::mem::take(&mut self.pending_dialog_tabs);
+            let action = self
+                .dialog
+                .as_mut()
+                .and_then(|d| dialog_pass(ctx, d, &pending_tabs).action);
             if let Some((accept, text)) = action {
                 self.send(Cmd::HandleDialog {
                     accept,
                     prompt_text: text,
                 });
                 self.dialog = None;
+                self.pending_dialog_tabs.clear();
+                self.refocus_page = true;
+                ctx.memory_mut(|m| m.request_focus(self.page_id));
+            }
+        } else {
+            self.pending_dialog_tabs.clear();
+        }
+
+        if let Some(menu) = &self.context_menu {
+            let pos = menu.pos;
+            let link = menu.link.clone();
+            let link_rects = menu.link_rects.clone();
+            let has_tab = active_id.is_some();
+            let connected = self.connected;
+            let reload_enabled = connected && has_tab;
+            let enabled = menu_enabled_entries(can_back, reload_enabled, link.as_deref());
+            let mut focused = clamp_menu_focus(menu.focused, &enabled);
+            let (shift_tab, tab, up, down, home, end, enter, space, esc) = ctx.input_mut(|i| {
+                let shift_tab = i.consume_key(Modifiers::SHIFT, Key::Tab);
+                let tab = i.consume_key(Modifiers::NONE, Key::Tab);
+                let up = i.consume_key(Modifiers::NONE, Key::ArrowUp);
+                let down = i.consume_key(Modifiers::NONE, Key::ArrowDown);
+                let home = i.consume_key(Modifiers::NONE, Key::Home);
+                let end = i.consume_key(Modifiers::NONE, Key::End);
+                let enter = i.consume_key(Modifiers::NONE, Key::Enter);
+                let space = i.consume_key(Modifiers::NONE, Key::Space);
+                let esc = i.consume_key(Modifiers::NONE, Key::Escape);
+                i.events.retain(|ev| {
+                    !matches!(
+                        ev,
+                        Event::Key { .. } | Event::Text(_) | Event::Copy | Event::Paste(_)
+                    )
+                });
+                (shift_tab, tab, up, down, home, end, enter, space, esc)
+            });
+            if shift_tab || up {
+                focused = menu_focus_step(focused, &enabled, MenuNav::Prev);
+            }
+            if tab || down {
+                focused = menu_focus_step(focused, &enabled, MenuNav::Next);
+            }
+            if home {
+                focused = menu_focus_step(focused, &enabled, MenuNav::First);
+            }
+            if end {
+                focused = menu_focus_step(focused, &enabled, MenuNav::Last);
+            }
+            let mut action: Option<MenuAction> = None;
+            let area = egui::Area::new(egui::Id::unique("bloodline-context-menu"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(pos)
+                .constrain_to(ctx.content_rect())
+                .show(ctx, |ui| {
+                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                        ui.set_min_width(190.0);
+                        ui.spacing_mut().button_padding = egui::vec2(10.0, 5.0);
+                        let item = |ui: &mut egui::Ui, entry: MenuEntry, label: &str, on: bool| {
+                            let resp = ui.add_enabled(on, egui::Button::new(label));
+                            if on && focused == Some(entry) {
+                                draw_focus_ring(ui.painter(), resp.rect);
+                            }
+                            resp.clicked()
+                        };
+                        if item(ui, MenuEntry::Back, "Back", can_back) {
+                            action = Some(MenuAction::Back);
+                        }
+                        if item(ui, MenuEntry::Reload, "Reload", reload_enabled) {
+                            action = Some(MenuAction::Reload);
+                        }
+                        if let Some(href) = &link {
+                            ui.separator();
+                            if item(ui, MenuEntry::CopyLink, "Copy link", true) {
+                                action = Some(MenuAction::CopyLink(href.clone()));
+                            }
+                            if item(
+                                ui,
+                                MenuEntry::OpenLink,
+                                "Open link in new tab",
+                                is_http_url(href),
+                            ) {
+                                action = Some(MenuAction::OpenLink(href.clone()));
+                            }
+                        }
+                        if action.is_none() && (enter || space) {
+                            action = match focused {
+                                Some(MenuEntry::Back) if can_back => Some(MenuAction::Back),
+                                Some(MenuEntry::Reload) if reload_enabled => {
+                                    Some(MenuAction::Reload)
+                                }
+                                Some(MenuEntry::CopyLink) => link.clone().map(MenuAction::CopyLink),
+                                Some(MenuEntry::OpenLink) => link
+                                    .clone()
+                                    .filter(|href| is_http_url(href))
+                                    .map(MenuAction::OpenLink),
+                                _ => None,
+                            };
+                        }
+                    });
+                });
+            if let Some(m) = self.context_menu.as_mut() {
+                m.rect = area.response.rect;
+                m.focused = focused;
+            }
+            if esc {
+                self.context_menu = None;
+                ctx.memory_mut(|m| m.request_focus(self.page_id));
+            } else if let Some(act) = action {
+                match act {
+                    MenuAction::Back => {
+                        self.invalidate_copy();
+                        if let Some(tab) = self.active.clone() {
+                            if let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab) {
+                                t.load_error = None;
+                            }
+                            self.send(Cmd::Back { tab });
+                        }
+                    }
+                    MenuAction::Reload => self.reload_active(),
+                    MenuAction::CopyLink(href) => {
+                        ctx.copy_text(href);
+                        self.notice = Some(("link copied".to_string(), Instant::now()));
+                        ctx.request_repaint_after(NOTICE_DURATION);
+                        if let Some(tab) = self.active.clone() {
+                            self.copy_overlay = Some(CopyOverlay {
+                                tab,
+                                rects: link_rects,
+                                until: Instant::now() + COPY_OVERLAY_DURATION,
+                            });
+                            ctx.request_repaint_after(COPY_OVERLAY_DURATION);
+                        }
+                    }
+                    MenuAction::OpenLink(href) => self.new_tab(ctx, href, false),
+                }
+                self.context_menu = None;
+                ctx.memory_mut(|m| m.request_focus(self.page_id));
+            }
+            if let Some(menu) = &self.context_menu {
+                let pressed_outside = ctx.input(|i| {
+                    i.pointer.any_pressed()
+                        && i.pointer
+                            .interact_pos()
+                            .is_some_and(|p| !menu.rect.contains(p))
+                });
+                if pressed_outside {
+                    self.context_menu = None;
+                    ctx.memory_mut(|m| m.request_focus(self.page_id));
+                }
             }
         }
 
@@ -1526,11 +2341,15 @@ impl eframe::App for App {
             self.new_tab(ctx, "about:blank".to_string(), true);
         }
         if want_back {
+            self.invalidate_context_menu();
+            self.invalidate_copy();
             if let Some(tab) = self.active.clone() {
                 self.send(Cmd::Back { tab });
             }
         }
         if want_forward {
+            self.invalidate_context_menu();
+            self.invalidate_copy();
             if let Some(tab) = self.active.clone() {
                 self.send(Cmd::Forward { tab });
             }
@@ -1561,10 +2380,33 @@ impl eframe::App for App {
             }
         }
 
-        // the Enter that submits the omnibox is still in this frame's events; do not also send it to the page
-        if !submitted_omnibox {
+        // egui still blocks interaction with the background for one pass after a modal closes; restore page focus after that pass's widgets ran
+        if refocus_page_after_modal && self.dialog.is_none() {
+            ctx.memory_mut(|m| m.request_focus(self.page_id));
+        }
+        // the Enter that submits the omnibox, or the click/key that answered a dialog, is still in this
+        // frame's events; do not also send it through to the page
+        if !submitted_omnibox && !dialog_open_at_start {
             self.handle_page_input(ctx, rect);
         }
+
+        // leaving the page for the omnibox or toolbar releases the page's DOM focus, so its focus ring does not linger
+        let page_focused = ctx.memory(|m| m.focused()) == Some(self.page_id);
+        if self.page_was_focused
+            && !page_focused
+            && self.connected
+            && self.dialog.is_none()
+            && let Some(tab) = self.active.clone()
+        {
+            let tag = self.next_eval_tag;
+            self.next_eval_tag += 1;
+            self.send(Cmd::Eval {
+                tab,
+                tag,
+                script: BLUR_ACTIVE_SCRIPT.to_string(),
+            });
+        }
+        self.page_was_focused = page_focused;
 
         if self.connected && self.requested_initial && !self.restoring && !self.tabs.is_empty() {
             let mut tabs = Vec::new();
@@ -1727,6 +2569,7 @@ fn special_key(key: Key) -> Option<KeyPress> {
     use Key::*;
     Some(match key {
         Enter => kp("Enter", "Enter", 13, "\r"),
+        Space => kp(" ", "Space", 32, " "),
         Backspace => kp("Backspace", "Backspace", 8, ""),
         Tab => kp("Tab", "Tab", 9, ""),
         Escape => kp("Escape", "Escape", 27, ""),
@@ -1920,5 +2763,676 @@ mod tests {
             assert!((w as f32 * scale - 1000.0 * ppp).abs() <= ppp);
             assert!((h as f32 * scale - 700.0 * ppp).abs() <= ppp);
         }
+    }
+
+    #[test]
+    fn page_focus_registration_keeps_egui_focus_across_passes() {
+        use eframe::egui::{
+            self, Event, Id, Modifiers, PointerButton, RawInput, Sense, pos2, vec2,
+        };
+        let ctx = egui::Context::default();
+        let page_id = Id::unique("bloodline-page-test");
+        let frame = |events: Vec<Event>| {
+            let input = RawInput {
+                events,
+                screen_rect: Some(egui::Rect::from_min_size(
+                    pos2(0.0, 0.0),
+                    vec2(800.0, 600.0),
+                )),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |root| {
+                let ctx = root.ctx().clone();
+                egui::CentralPanel::default().show(root, |ui| {
+                    let rect = ui.available_rect_before_wrap();
+                    let _ = ui.interact(rect, page_id, Sense::click());
+                    if ui.input(|i| i.pointer.any_pressed()) {
+                        ctx.memory_mut(|m| m.request_focus(page_id));
+                    }
+                });
+            });
+            out.textures_delta.clear();
+        };
+        frame(vec![]);
+        frame(vec![
+            Event::PointerMoved(pos2(100.0, 100.0)),
+            Event::PointerButton {
+                pos: pos2(100.0, 100.0),
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        ]);
+        assert_eq!(ctx.memory(|m| m.focused()), Some(page_id));
+        for _ in 0..4 {
+            frame(vec![]);
+        }
+        assert_eq!(ctx.memory(|m| m.focused()), Some(page_id));
+    }
+
+    #[test]
+    fn page_tabs_are_stripped_for_egui_and_keep_page_focus_across_consecutive_presses() {
+        use super::take_page_tab_events;
+        use eframe::egui::{
+            self, Event, Id, Key, Modifiers, RawInput, Sense, TextEdit, pos2, vec2,
+        };
+
+        let key_tab = |modifiers: Modifiers| Event::Key {
+            key: Key::Tab,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        let mut ctrl_events = vec![key_tab(Modifiers::CTRL)];
+        assert!(
+            take_page_tab_events(&mut ctrl_events).is_empty(),
+            "ctrl+tab is the shell's tab cycler, not page focus"
+        );
+        assert_eq!(ctrl_events.len(), 1);
+
+        let ctx = egui::Context::default();
+        let page_id = Id::unique("bloodline-page-test");
+        let omnibox_id = Id::unique("bloodline-omnibox-test");
+        let mut omnibox = String::from("https://a.test");
+        let mut frame = |events: Vec<Event>| -> Vec<(Modifiers, bool)> {
+            let mut events = events;
+            let taken = take_page_tab_events(&mut events);
+            if !taken.is_empty() {
+                ctx.memory_mut(|m| m.request_focus(page_id));
+            }
+            let input = RawInput {
+                events,
+                screen_rect: Some(egui::Rect::from_min_size(
+                    pos2(0.0, 0.0),
+                    vec2(800.0, 600.0),
+                )),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |root| {
+                let ctx = root.ctx().clone();
+                egui::Panel::top("chrome").show(root, |ui| {
+                    ui.add(TextEdit::singleline(&mut omnibox).id(omnibox_id));
+                });
+                egui::CentralPanel::default().show(root, |ui| {
+                    let rect = ui.available_rect_before_wrap();
+                    let _ = ui.interact(rect, page_id, Sense::click());
+                    if ctx.memory(|m| m.has_focus(page_id)) {
+                        ctx.memory_mut(|m| {
+                            m.set_focus_lock_filter(
+                                page_id,
+                                egui::EventFilter {
+                                    tab: true,
+                                    horizontal_arrows: true,
+                                    vertical_arrows: true,
+                                    escape: true,
+                                },
+                            );
+                        });
+                    }
+                });
+            });
+            out.textures_delta.clear();
+            taken
+        };
+
+        frame(vec![]);
+        ctx.memory_mut(|m| m.request_focus(omnibox_id));
+        frame(vec![]);
+        assert_eq!(ctx.memory(|m| m.focused()), Some(omnibox_id));
+
+        let taken = frame(vec![key_tab(Modifiers::NONE)]);
+        assert_eq!(taken.len(), 1, "the Tab must still reach page input");
+        assert_eq!(ctx.memory(|m| m.focused()), Some(page_id));
+        for _ in 0..3 {
+            let taken = frame(vec![key_tab(Modifiers::NONE)]);
+            assert_eq!(taken.len(), 1);
+            assert_eq!(
+                ctx.memory(|m| m.focused()),
+                Some(page_id),
+                "consecutive Tab presses must not escape to chrome widgets"
+            );
+        }
+        let taken = frame(vec![key_tab(Modifiers::SHIFT)]);
+        assert_eq!(taken.len(), 1);
+        assert!(taken[0].0.shift);
+        assert_eq!(ctx.memory(|m| m.focused()), Some(page_id));
+    }
+
+    #[test]
+    fn context_menu_drops_late_probe_results_after_invalidation() {
+        use super::{ContextMenu, MenuEntry, ctx_probe_result, reset_context_menu};
+        use eframe::egui::pos2;
+        let enabled = [
+            MenuEntry::Back,
+            MenuEntry::Reload,
+            MenuEntry::CopyLink,
+            MenuEntry::OpenLink,
+        ];
+        let mut menu: Option<ContextMenu> = None;
+        let mut probe = Some((4u64, pos2(50.0, 60.0)));
+        // tab switch, navigation, tab close and dialog open all reset both fields the same way
+        reset_context_menu(&mut menu, &mut probe);
+        assert!(
+            ctx_probe_result(
+                &mut probe,
+                4,
+                Some("https://old.example/".to_string()),
+                vec![],
+                &enabled,
+            )
+            .is_none(),
+            "a late result for an invalidated probe must not reopen the menu"
+        );
+        assert!(menu.is_none());
+
+        probe = Some((9, pos2(10.0, 20.0)));
+        assert!(ctx_probe_result(&mut probe, 8, None, vec![], &enabled).is_none());
+        assert_eq!(probe, Some((9, pos2(10.0, 20.0))));
+
+        let rects = vec![[12.0, 14.0, 80.0, 18.0]];
+        let opened = ctx_probe_result(
+            &mut probe,
+            9,
+            Some("https://new.example/".to_string()),
+            rects.clone(),
+            &enabled,
+        )
+        .expect("matching fresh probe opens the menu");
+        assert_eq!(opened.link.as_deref(), Some("https://new.example/"));
+        assert_eq!(opened.link_rects, rects);
+        assert_eq!(opened.focused, Some(MenuEntry::Back));
+        assert_eq!(opened.pos, pos2(10.0, 20.0));
+        menu = Some(opened);
+        assert!(probe.is_none());
+        assert!(ctx_probe_result(&mut probe, 9, None, vec![], &enabled).is_none());
+        assert!(menu.is_some());
+    }
+
+    #[test]
+    fn escape_consumed_for_menu_is_gone_before_page_events_are_read() {
+        use eframe::egui::{self, Event, Key, Modifiers, RawInput, pos2, vec2};
+        let ctx = egui::Context::default();
+        let input = RawInput {
+            events: vec![Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+            screen_rect: Some(egui::Rect::from_min_size(
+                pos2(0.0, 0.0),
+                vec2(400.0, 300.0),
+            )),
+            focused: true,
+            ..Default::default()
+        };
+        let mut consumed = false;
+        let mut leaked = true;
+        let mut still_pressed = true;
+        let mut out = ctx.run_ui(input, |_root| {
+            consumed = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
+            let events = ctx.input(|i| i.events.clone());
+            leaked = events.iter().any(|e| {
+                matches!(
+                    e,
+                    Event::Key {
+                        key: Key::Escape,
+                        pressed: true,
+                        ..
+                    }
+                )
+            });
+            still_pressed = ctx.input(|i| i.key_pressed(Key::Escape));
+        });
+        out.textures_delta.clear();
+        assert!(consumed);
+        assert!(
+            !leaked,
+            "page input reads events after the menu block, Escape must be gone"
+        );
+        assert!(!still_pressed);
+    }
+
+    #[test]
+    fn menu_focus_step_cycles_enabled_entries_and_wraps() {
+        use super::{MenuEntry, MenuNav, menu_focus_step};
+        let all = [
+            MenuEntry::Back,
+            MenuEntry::Reload,
+            MenuEntry::CopyLink,
+            MenuEntry::OpenLink,
+        ];
+        let mut at = Some(MenuEntry::Back);
+        for expected in [
+            MenuEntry::Reload,
+            MenuEntry::CopyLink,
+            MenuEntry::OpenLink,
+            MenuEntry::Back,
+        ] {
+            at = menu_focus_step(at, &all, MenuNav::Next);
+            assert_eq!(at, Some(expected));
+        }
+        for expected in [
+            MenuEntry::OpenLink,
+            MenuEntry::CopyLink,
+            MenuEntry::Reload,
+            MenuEntry::Back,
+        ] {
+            at = menu_focus_step(at, &all, MenuNav::Prev);
+            assert_eq!(at, Some(expected));
+        }
+        assert_eq!(
+            menu_focus_step(Some(MenuEntry::CopyLink), &all, MenuNav::First),
+            Some(MenuEntry::Back)
+        );
+        assert_eq!(
+            menu_focus_step(Some(MenuEntry::CopyLink), &all, MenuNav::Last),
+            Some(MenuEntry::OpenLink)
+        );
+
+        // disabled entries in the middle are skipped in both directions
+        let sparse = [MenuEntry::Back, MenuEntry::OpenLink];
+        assert_eq!(
+            menu_focus_step(Some(MenuEntry::Back), &sparse, MenuNav::Next),
+            Some(MenuEntry::OpenLink)
+        );
+        assert_eq!(
+            menu_focus_step(Some(MenuEntry::OpenLink), &sparse, MenuNav::Next),
+            Some(MenuEntry::Back)
+        );
+        assert_eq!(
+            menu_focus_step(Some(MenuEntry::Back), &sparse, MenuNav::Prev),
+            Some(MenuEntry::OpenLink)
+        );
+        assert_eq!(
+            menu_focus_step(Some(MenuEntry::OpenLink), &sparse, MenuNav::Prev),
+            Some(MenuEntry::Back)
+        );
+
+        // a single enabled entry stays put under both directions
+        let one = [MenuEntry::Reload];
+        assert_eq!(
+            menu_focus_step(Some(MenuEntry::Reload), &one, MenuNav::Next),
+            Some(MenuEntry::Reload)
+        );
+        assert_eq!(
+            menu_focus_step(Some(MenuEntry::Reload), &one, MenuNav::Prev),
+            Some(MenuEntry::Reload)
+        );
+    }
+
+    #[test]
+    fn menu_focus_clamps_disabled_or_missing_focus_and_handles_all_disabled() {
+        use super::{MenuEntry, MenuNav, clamp_menu_focus, menu_focus_step};
+        let enabled = [MenuEntry::Back, MenuEntry::Reload];
+        assert_eq!(
+            clamp_menu_focus(Some(MenuEntry::CopyLink), &enabled),
+            Some(MenuEntry::Back),
+            "focus on a since-disabled entry clamps to the first enabled one"
+        );
+        assert_eq!(clamp_menu_focus(None, &enabled), Some(MenuEntry::Back));
+        assert_eq!(
+            clamp_menu_focus(Some(MenuEntry::Reload), &enabled),
+            Some(MenuEntry::Reload)
+        );
+        assert_eq!(clamp_menu_focus(Some(MenuEntry::Back), &[]), None);
+        assert_eq!(clamp_menu_focus(None, &[]), None);
+
+        assert_eq!(
+            menu_focus_step(Some(MenuEntry::CopyLink), &enabled, MenuNav::Next),
+            Some(MenuEntry::Back),
+            "next from a disabled entry lands on the first enabled entry"
+        );
+        assert_eq!(
+            menu_focus_step(Some(MenuEntry::CopyLink), &enabled, MenuNav::Prev),
+            Some(MenuEntry::Reload)
+        );
+        for nav in [MenuNav::Next, MenuNav::Prev, MenuNav::First, MenuNav::Last] {
+            assert_eq!(menu_focus_step(Some(MenuEntry::Back), &[], nav), None);
+            assert_eq!(menu_focus_step(None, &[], nav), None);
+        }
+    }
+
+    #[test]
+    fn menu_enabled_entries_follow_button_rules() {
+        use super::{MenuEntry, menu_enabled_entries};
+        assert_eq!(menu_enabled_entries(false, false, None), Vec::new());
+        assert_eq!(
+            menu_enabled_entries(true, true, None),
+            vec![MenuEntry::Back, MenuEntry::Reload]
+        );
+        assert_eq!(
+            menu_enabled_entries(false, true, Some("javascript:void(0)")),
+            vec![MenuEntry::Reload, MenuEntry::CopyLink]
+        );
+        assert_eq!(
+            menu_enabled_entries(true, false, Some("https://example.test/a")),
+            vec![MenuEntry::Back, MenuEntry::CopyLink, MenuEntry::OpenLink]
+        );
+    }
+
+    #[test]
+    fn copy_payload_parses_json_and_falls_back_for_legacy_strings() {
+        use super::parse_copy_payload;
+        let parsed = parse_copy_payload(
+            r#"{"text":"hello world","rects":[[1,2,30,12],[0,0,0,5],[4,5,-2,8],"x",[3,4,5,6]]}"#,
+        );
+        assert_eq!(parsed.text, "hello world");
+        assert_eq!(
+            parsed.rects,
+            vec![[1.0, 2.0, 30.0, 12.0], [3.0, 4.0, 5.0, 6.0]]
+        );
+
+        let empty = parse_copy_payload(r#"{"text":"","rects":[[1,2,3,4]]}"#);
+        assert_eq!(empty.text, "");
+        assert!(empty.rects.is_empty());
+
+        let legacy = parse_copy_payload("plain old selection");
+        assert_eq!(legacy.text, "plain old selection");
+        assert!(legacy.rects.is_empty());
+
+        let malformed = parse_copy_payload("{\"text\": \"cut off");
+        assert_eq!(malformed.text, "{\"text\": \"cut off");
+        assert!(malformed.rects.is_empty());
+
+        let bad_shape = parse_copy_payload(r#"{"text":42,"rects":[]}"#);
+        assert_eq!(bad_shape.text, "");
+        assert!(bad_shape.rects.is_empty());
+    }
+
+    #[test]
+    fn css_rects_map_into_the_page_rect() {
+        use super::css_rect_to_screen;
+        use eframe::egui::{Rect, pos2};
+        let page = Rect::from_min_max(pos2(100.0, 50.0), pos2(500.0, 250.0));
+        let mapped = css_rect_to_screen([10.0, 20.0, 30.0, 40.0], page, 200.0, 100.0)
+            .expect("valid rect maps");
+        assert_eq!(mapped.min, pos2(120.0, 90.0));
+        assert_eq!(mapped.max, pos2(180.0, 170.0));
+
+        // css size falls back to rect size when the page has not reported one
+        let fallback = css_rect_to_screen([10.0, 20.0, 30.0, 40.0], page, 400.0, 200.0)
+            .expect("fallback css size maps");
+        assert_eq!(fallback.min, pos2(110.0, 70.0));
+        assert_eq!(fallback.max, pos2(140.0, 110.0));
+
+        assert!(css_rect_to_screen([0.0, 0.0, 0.0, 10.0], page, 200.0, 100.0).is_none());
+        assert!(css_rect_to_screen([f32::NAN, 0.0, 10.0, 10.0], page, 200.0, 100.0).is_none());
+        assert!(
+            css_rect_to_screen([0.0, 0.0, 10.0, 10.0], page, 0.0, 100.0).is_none(),
+            "missing css dimensions are rejected"
+        );
+    }
+
+    #[test]
+    fn link_probe_parses_href_and_rects() {
+        use super::{link_hit_script, parse_link_hit};
+        let (href, rects) = parse_link_hit(
+            r#"{"href":"https://example.test/","rects":[[5,6,70,18],[8,24,40,16],[0,0,0,0]]}"#,
+        )
+        .expect("probe json parses");
+        assert_eq!(href, "https://example.test/");
+        assert_eq!(rects, vec![[5.0, 6.0, 70.0, 18.0], [8.0, 24.0, 40.0, 16.0]]);
+
+        let (href, rects) = parse_link_hit(r#"{"href":"https://example.test/"}"#)
+            .expect("old probe without rects still parses");
+        assert_eq!(href, "https://example.test/");
+        assert!(rects.is_empty());
+        assert!(parse_link_hit(r#"{"href":""}"#).is_none());
+        assert!(parse_link_hit("").is_none());
+        assert!(parse_link_hit("not json").is_none());
+
+        let script = link_hit_script(12.5, 34.0);
+        assert!(script.contains("12.5"));
+        assert!(script.contains("getClientRects"));
+        assert!(script.contains("getBoundingClientRect"));
+        assert!(script.contains("rects"));
+    }
+
+    type DialogCheck = (
+        Option<eframe::egui::Id>,
+        Vec<eframe::egui::Id>,
+        Option<(bool, Option<String>)>,
+    );
+
+    fn dialog_test_pass(
+        ctx: &eframe::egui::Context,
+        dialog: &mut super::DialogState,
+        events: Vec<eframe::egui::Event>,
+        page_id: eframe::egui::Id,
+    ) -> DialogCheck {
+        use super::{dialog_pass, take_page_tab_events};
+        use eframe::egui::{self, Modifiers, RawInput, Sense, pos2, vec2};
+        let mut events = events;
+        // same stripping raw_input_hook does before egui's focus navigation sees the pass
+        let pending: Vec<Modifiers> = take_page_tab_events(&mut events)
+            .into_iter()
+            .map(|(mods, _)| mods)
+            .collect();
+        let input = RawInput {
+            events,
+            screen_rect: Some(egui::Rect::from_min_size(
+                pos2(0.0, 0.0),
+                vec2(800.0, 600.0),
+            )),
+            focused: true,
+            ..Default::default()
+        };
+        let mut result: Option<super::DialogPass> = None;
+        let mut out = ctx.run_ui(input, |root| {
+            let ctx = root.ctx().clone();
+            egui::Panel::top("dialog-test-chrome").show(root, |ui| {
+                let _ = ui.button("chrome");
+            });
+            egui::CentralPanel::default().show(root, |ui| {
+                let rect = ui.available_rect_before_wrap();
+                let _ = ui.interact(rect, page_id, Sense::click());
+            });
+            result = Some(dialog_pass(&ctx, dialog, &pending));
+        });
+        out.textures_delta.clear();
+        let pass = result.expect("dialog pass ran");
+        (ctx.memory(|m| m.focused()), pass.controls, pass.action)
+    }
+
+    fn dialog_tab_event(modifiers: eframe::egui::Modifiers) -> eframe::egui::Event {
+        eframe::egui::Event::Key {
+            key: eframe::egui::Key::Tab,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    #[test]
+    fn dialog_tab_focus_stays_inside_the_modal_across_passes() {
+        use super::DialogState;
+        use eframe::egui::{self, Id, Modifiers};
+        let ctx = egui::Context::default();
+        let page_id = Id::unique("bloodline-dialog-test-page");
+        let mut dialog = DialogState {
+            kind: "confirm".to_string(),
+            message: "leave this form?".to_string(),
+            input: String::new(),
+            focus_init: false,
+        };
+
+        let (focused, controls, action) = dialog_test_pass(&ctx, &mut dialog, vec![], page_id);
+        assert!(action.is_none());
+        assert_eq!(controls.len(), 2, "confirm renders OK and Cancel");
+        assert!(dialog.focus_init);
+        assert_eq!(
+            focused,
+            Some(controls[1]),
+            "confirm opens with focus on Cancel"
+        );
+
+        let (focused, controls_again, _) = dialog_test_pass(&ctx, &mut dialog, vec![], page_id);
+        assert_eq!(controls_again, controls);
+        assert_eq!(focused, Some(controls[1]));
+
+        let (focused, _, _) = dialog_test_pass(
+            &ctx,
+            &mut dialog,
+            vec![dialog_tab_event(Modifiers::NONE)],
+            page_id,
+        );
+        assert_eq!(focused, Some(controls[0]), "Tab moves Cancel to OK");
+        let (focused, _, _) = dialog_test_pass(
+            &ctx,
+            &mut dialog,
+            vec![dialog_tab_event(Modifiers::NONE)],
+            page_id,
+        );
+        assert_eq!(focused, Some(controls[1]), "Tab wraps OK back to Cancel");
+
+        let (focused, _, _) = dialog_test_pass(
+            &ctx,
+            &mut dialog,
+            vec![dialog_tab_event(Modifiers::SHIFT)],
+            page_id,
+        );
+        assert_eq!(focused, Some(controls[0]), "Shift+Tab moves Cancel to OK");
+        let (focused, _, _) = dialog_test_pass(
+            &ctx,
+            &mut dialog,
+            vec![dialog_tab_event(Modifiers::SHIFT)],
+            page_id,
+        );
+        assert_eq!(focused, Some(controls[1]), "Shift+Tab wraps OK to Cancel");
+
+        // even with egui focus parked on the page, Tab must land inside the modal
+        ctx.memory_mut(|m| m.request_focus(page_id));
+        let (focused, _, _) = dialog_test_pass(
+            &ctx,
+            &mut dialog,
+            vec![dialog_tab_event(Modifiers::NONE)],
+            page_id,
+        );
+        assert!(
+            focused.is_some_and(|id| controls.contains(&id)),
+            "Tab must not stay on the page or move to chrome while a dialog is open"
+        );
+    }
+
+    #[test]
+    fn dialog_initial_focus_uses_kind_defaults() {
+        use super::DialogState;
+        use eframe::egui::{self, Id};
+        for (kind, expected_index) in [("alert", 0usize), ("confirm", 1), ("beforeunload", 1)] {
+            let ctx = egui::Context::default();
+            let page_id = Id::unique("bloodline-dialog-default-page");
+            let mut dialog = DialogState {
+                kind: kind.to_string(),
+                message: "message".to_string(),
+                input: String::new(),
+                focus_init: false,
+            };
+            let (focused, controls, action) = dialog_test_pass(&ctx, &mut dialog, vec![], page_id);
+            assert!(action.is_none());
+            assert!(
+                expected_index < controls.len(),
+                "{kind} has the expected buttons"
+            );
+            assert_eq!(
+                focused,
+                Some(controls[expected_index]),
+                "{kind} focuses its default button"
+            );
+            assert!(dialog.focus_init);
+        }
+
+        let ctx = egui::Context::default();
+        let page_id = Id::unique("bloodline-dialog-default-page");
+        let mut dialog = DialogState {
+            kind: "prompt".to_string(),
+            message: "name?".to_string(),
+            input: "default".to_string(),
+            focus_init: false,
+        };
+        let (focused, controls, _) = dialog_test_pass(&ctx, &mut dialog, vec![], page_id);
+        assert_eq!(controls.len(), 3, "prompt renders input, OK and Cancel");
+        assert_eq!(
+            focused,
+            Some(controls[0]),
+            "prompt keeps initial focus on its text input"
+        );
+        let (focused, _, _) = dialog_test_pass(
+            &ctx,
+            &mut dialog,
+            vec![dialog_tab_event(eframe::egui::Modifiers::NONE)],
+            page_id,
+        );
+        assert_eq!(
+            focused,
+            Some(controls[1]),
+            "Tab moves from the prompt input to OK"
+        );
+    }
+
+    fn page_only_pass(
+        ctx: &eframe::egui::Context,
+        page_id: eframe::egui::Id,
+        refocus_after_layout: bool,
+    ) -> Option<eframe::egui::Id> {
+        use eframe::egui::{self, RawInput, Sense, pos2, vec2};
+        let input = RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                pos2(0.0, 0.0),
+                vec2(800.0, 600.0),
+            )),
+            focused: true,
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |root| {
+            let ctx = root.ctx().clone();
+            egui::Panel::top("dialog-test-chrome").show(root, |ui| {
+                let _ = ui.button("chrome");
+            });
+            egui::CentralPanel::default().show(root, |ui| {
+                let rect = ui.available_rect_before_wrap();
+                let _ = ui.interact(rect, page_id, Sense::click());
+            });
+            if refocus_after_layout {
+                ctx.memory_mut(|m| m.request_focus(page_id));
+            }
+        });
+        out.textures_delta.clear();
+        ctx.memory(|m| m.focused())
+    }
+
+    #[test]
+    fn dialog_answer_restores_page_focus_after_modal_layer_clears() {
+        use super::DialogState;
+        use eframe::egui::{self, Event, Id, Key, Modifiers};
+        let ctx = egui::Context::default();
+        let page_id = Id::unique("bloodline-dialog-return-page");
+        let mut dialog = DialogState {
+            kind: "alert".to_string(),
+            message: "hi".to_string(),
+            input: String::new(),
+            focus_init: false,
+        };
+        let (_, _, action) = dialog_test_pass(&ctx, &mut dialog, vec![], page_id);
+        assert!(action.is_none());
+        let enter = Event::Key {
+            key: Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        let (_, _, action) = dialog_test_pass(&ctx, &mut dialog, vec![enter], page_id);
+        assert_eq!(action, Some((true, None)), "Enter accepts an alert");
+        ctx.memory_mut(|m| m.request_focus(page_id));
+        assert_eq!(page_only_pass(&ctx, page_id, true), Some(page_id));
+        assert_eq!(
+            page_only_pass(&ctx, page_id, false),
+            Some(page_id),
+            "page focus must stick after the modal layer is gone"
+        );
     }
 }

@@ -6,12 +6,14 @@ a lightweight desktop browser shell in rust around [blood-browser](https://blood
 
 - window, tab strip, omnibox, back / forward / reload / stop; popups and target=_blank open as tabs
 - live viewport frames from `Page.startScreencast`, decoded off the ui thread
-- mouse, wheel, keyboard and text input forwarded through `Input.*`
+- mouse, wheel, keyboard and text input forwarded through `Input.*`; clicking the page or tabbing from the omnibox keeps page keyboard focus, so typing, space, Backspace, Enter, Tab / Shift+Tab traversal with a visible focus outline on page controls (including pages that reset outlines and controls inside open shadow roots), Shift+arrows selection, ctrl+a, ctrl+c (page or input selection, with a short blue highlight over the copied text and a copied notice in the status bar) and ctrl+v work without clicking again
+- right-click inside the page opens a context menu: Back, Reload, and for links Copy link and Open link in new tab; unavailable entries are disabled, link entries appear only over a link, Tab / Shift+Tab / arrow keys move between enabled entries, Enter or Space activates, Escape or a click outside dismisses it, it returns focus to the page, and it stays inside the window. a click outside still reaches the page; Copy link highlights the link briefly and ignores page keys while open
 - loading state in the status bar and reload button turning into stop; a failed navigation shows an error page with the url and the engine error code instead of leaving the old page up, and reload retries it
-- page `alert`, `confirm` and `prompt` dialogs open a modal in the shell and return the answer to the page; leave-page prompts use the same modal if the engine sends one
+- page `alert`, `confirm` and `prompt` dialogs open a modal in the shell and return the answer to the page; leave-page prompts use the same modal if the engine sends one. Tab / Shift+Tab cycle the dialog controls with a visible ring, the default button or prompt field is focused immediately, the closing key or click does not fall through to the page, and focus returns to the page afterwards
 - omnibox: full urls pass through, bare hosts default to https, and localhost, ip literals and bare host:port names default to http; everything else searches
 - history log in `history.json` (data dir) with a side panel (history button or ctrl+h), click an entry to open it
 - downloads through `Browser.setDownloadBehavior`, listed in the side panel and the status bar
+- status bar shows connection and loading state on the left and cpu plus working-set memory of the shell process on the right
 - bookmarks in `bookmarks.json` with a toolbar toggle (ctrl+d) and the side panel, click an entry to open it
 - per-tab zoom (ctrl+= / ctrl+- / ctrl+0), shown in the status bar when not at 100%
 - ctrl+f find in page (enter next, shift+enter previous, esc closes), ctrl+c copies the selection, ctrl+v pastes text
@@ -41,12 +43,12 @@ target\release\bloodline.exe --engine "wsl.exe --exec /home/you/.local/bin/blood
 
 ## measured
 
-`tools/m0-probe.mjs` against engine 0.1.10 on loopback (2 vcpu hetzner box, 1280x800 viewport, 12966 px tall page):
+`tools/m0-probe.mjs` against engine 0.1.12 in WSL2 on the dev machine (1280x800 viewport, 12968 px tall page):
 
-- scroll wheel to next frame: p50 9.2 ms, p95 16 ms; 12 of 12 wheel events produced a frame
-- jpeg frame size: about 213 KB
-- `Input.insertText` to frame: 9.7 ms
-- click that repaints the body background: 61.6 ms
+- scroll wheel to next frame: p50 5.8 ms, p95 6.6 ms; 12 of 12 wheel events produced a frame
+- jpeg frame size: about 225 KB
+- `Input.insertText` to frame: 6.6 ms
+- click that repaints the body background: 58.1 ms
 - idle: 0 frames in 2 s
 
 ## checks
@@ -57,6 +59,6 @@ target\release\bloodline.exe --engine "wsl.exe --exec /home/you/.local/bin/blood
 
 ## limits
 
-downloads are listed for the current session only. file inputs and uploads are not handled by the shell. no media, extensions, IME composition or sandbox yet; those are engine-level or later work. after a connection drop or engine restart, tabs are restored by URL and order with the active tab and zoom, not by page state: scroll, form input, page JavaScript state and back/forward history inside each tab are lost. only the direct owned tunnel or engine process is stopped on exit. reopening a closed tab with ctrl+shift+t only reopens its url.
+downloads are listed for the current session only. file inputs and uploads are not handled by the shell. no media, extensions, IME composition or sandbox yet; those are engine-level or later work. after a connection drop or engine restart, tabs are restored by URL and order with the active tab and zoom, not by page state: scroll, form input, page JavaScript state and back/forward history inside each tab are lost. only the direct owned tunnel or engine process is stopped on exit. reopening a closed tab with ctrl+shift+t only reopens its url. the context menu is the shell's own: right-click is not forwarded to page scripts (sites with custom context menus do not see it), and there are no cut/copy/paste entries in the menu itself (use the keyboard shortcuts). the focus outline is a default layered stylesheet plus an inline fallback when the computed style has no outline or box-shadow, so author outline resets and open shadow roots are covered, while closed shadow roots cannot be reached and a transparent outline or box-shadow counts as an existing indicator and is left alone. copied-text highlights use the selection rectangles; wrapped multi-line textarea selections fall back to the textarea content box.
 
 engine behaviors the shell works around or reports: a failed navigation returns `errorText` and leaves the previous page in place (the shell shows its own error page), new page targets are first announced with an empty url before `targetInfoChanged` fills it in, a title set during initial page load can lag until the next title change, stopping a load leaves the partial document in place, and a leave-page prompt was not observed for `beforeunload` in the matrix.

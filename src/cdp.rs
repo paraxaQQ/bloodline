@@ -18,6 +18,152 @@ use crate::settings::Settings;
 
 pub type TabId = String;
 
+/// Restores a visible keyboard focus ring in pages whose engine default outline is `none`, as a
+/// low-priority author layer so any focus style the page itself defines still wins. Pages that
+/// erase outlines with unlayered or `!important` rules, and controls inside open shadow roots that
+/// the document layer cannot reach, get an inline `!important` fallback on focus instead. Existing
+/// visible indicators are left alone, and any inline outline we add is restored on blur.
+const FOCUS_RING_SCRIPT: &str = r#"(() => {
+  if (globalThis.__bloodlineFocusRing) return;
+  const css = '@layer bloodline-focus { :focus-visible { outline: 2px solid #1a73e8; outline-offset: 2px; } }';
+  const fallbackOutline = '2px solid #1a73e8';
+  const fallbackOffset = '2px';
+  const mark = () => { try { Object.defineProperty(globalThis, '__bloodlineFocusRing', { value: true }); } catch (e) {} };
+  const styled = new Map();
+  const deepActive = () => {
+    let active = document.activeElement;
+    while (active && active.shadowRoot && active.shadowRoot.activeElement) {
+      active = active.shadowRoot.activeElement;
+    }
+    return active;
+  };
+  const hasVisibleIndicator = (el) => {
+    const computed = getComputedStyle(el);
+    const width = parseFloat(computed.outlineWidth) || 0;
+    if (computed.outlineStyle && computed.outlineStyle !== 'none' && width > 0) return true;
+    return Boolean(computed.boxShadow) && computed.boxShadow !== 'none';
+  };
+  const snapshot = (el) => ({
+    hadStyleAttribute: el.hasAttribute('style'),
+    outline: el.style.getPropertyValue('outline'),
+    outlinePriority: el.style.getPropertyPriority('outline'),
+    offset: el.style.getPropertyValue('outline-offset'),
+    offsetPriority: el.style.getPropertyPriority('outline-offset'),
+  });
+  const restore = (el) => {
+    const previous = styled.get(el);
+    if (!previous) return;
+    styled.delete(el);
+    try {
+      if (previous.outline !== '' || previous.outlinePriority !== '') {
+        el.style.setProperty('outline', previous.outline, previous.outlinePriority);
+      } else {
+        el.style.removeProperty('outline');
+      }
+      if (previous.offset !== '' || previous.offsetPriority !== '') {
+        el.style.setProperty('outline-offset', previous.offset, previous.offsetPriority);
+      } else {
+        el.style.removeProperty('outline-offset');
+      }
+      if (!previous.hadStyleAttribute && el.getAttribute('style') === '') el.removeAttribute('style');
+    } catch (e) {}
+  };
+  const clearStyledExcept = (keep) => {
+    for (const el of Array.from(styled.keys())) {
+      if (el !== keep) restore(el);
+    }
+  };
+  const apply = (el) => {
+    if (!(el instanceof Element)) return;
+    if (deepActive() !== el) return;
+    if (!el.matches(':focus-visible')) return;
+    if (styled.has(el)) return;
+    if (hasVisibleIndicator(el)) return;
+    styled.set(el, snapshot(el));
+    el.style.setProperty('outline', fallbackOutline, 'important');
+    el.style.setProperty('outline-offset', fallbackOffset, 'important');
+  };
+  const watched = new WeakSet();
+  const watchRoot = (root) => {
+    if (!root || watched.has(root)) return;
+    watched.add(root);
+    root.addEventListener('focusin', onFocusIn, true);
+    root.addEventListener('focusout', onFocusOut, true);
+  };
+  const watchRootsInPath = (path) => {
+    if (!path) return;
+    for (const node of path) {
+      if (node instanceof ShadowRoot) watchRoot(node);
+    }
+  };
+  const watchActiveRoots = () => {
+    let active = document.activeElement;
+    while (active && active.shadowRoot) {
+      watchRoot(active.shadowRoot);
+      active = active.shadowRoot.activeElement;
+    }
+  };
+  const eventPath = (event) => (event.composedPath ? event.composedPath() : null);
+  const targetOf = (event, path) => (path && path.length ? path[0] : event.target);
+  const onFocusIn = (event) => {
+    try {
+      const path = eventPath(event);
+      watchRootsInPath(path);
+      const el = targetOf(event, path);
+      clearStyledExcept(el instanceof Element ? el : null);
+      apply(el);
+    } catch (e) {}
+  };
+  const onFocusOut = (event) => {
+    try {
+      const path = eventPath(event);
+      watchRootsInPath(path);
+      const el = targetOf(event, path);
+      if (styled.has(el)) restore(el);
+    } catch (e) {}
+  };
+  let cssInstalled = false;
+  try {
+    const sheet = new CSSStyleSheet();
+    sheet.replaceSync(css);
+    document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet];
+    cssInstalled = true;
+  } catch (e) {}
+  const installFallbackStylesheet = () => {
+    if (cssInstalled) return;
+    try {
+      const root = document.documentElement;
+      if (!root) return;
+      const style = document.createElement('style');
+      style.textContent = css;
+      root.appendChild(style);
+      cssInstalled = true;
+    } catch (e) {}
+  };
+  const applyToDeepActive = () => {
+    watchActiveRoots();
+    clearStyledExcept(null);
+    apply(deepActive());
+  };
+  try {
+    installFallbackStylesheet();
+    document.addEventListener('focusin', onFocusIn, true);
+    document.addEventListener('focusout', onFocusOut, true);
+    applyToDeepActive();
+    mark();
+  } catch (e) {}
+  if (document.readyState === 'loading') {
+    try {
+      document.addEventListener('DOMContentLoaded', () => {
+        try {
+          installFallbackStylesheet();
+          applyToDeepActive();
+        } catch (e) {}
+      }, { once: true });
+    } catch (e) {}
+  }
+})()"#;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RestoredTab {
     pub id: TabId,
@@ -180,12 +326,17 @@ struct SavedTabs {
 struct Restore {
     saved: SavedTabs,
     slots: Vec<Option<RestoredTab>>,
+    next_create: usize,
 }
 
 impl Restore {
     fn new(saved: SavedTabs) -> Self {
         let slots = vec![None; saved.tabs.len()];
-        Restore { saved, slots }
+        Restore {
+            saved,
+            slots,
+            next_create: 0,
+        }
     }
 }
 
@@ -1187,22 +1338,25 @@ impl Conn {
             let msg = err["message"].as_str().unwrap_or("unknown error");
             match self.pending.remove(&id) {
                 Some(Pending::Attach(tab)) => {
-                    let _ = self
-                        .events
-                        .send(Event::Error(format!("{method} failed: {msg}")));
-                    if self.restoring {
-                        self.abort_restore(format!("cannot attach restored tab: {msg}"));
-                    } else {
-                        self.request(
-                            "Target.closeTarget",
-                            json!({ "targetId": tab }),
-                            None,
-                            Pending::None,
-                        );
+                    if !self.hidden.contains(&tab) {
+                        let _ = self
+                            .events
+                            .send(Event::Error(format!("{method} failed: {msg}")));
+                        if !self.restoring {
+                            self.request(
+                                "Target.closeTarget",
+                                json!({ "targetId": tab }),
+                                None,
+                                Pending::None,
+                            );
+                        }
                     }
                 }
                 Some(Pending::RestoreCreate { .. }) => {
-                    self.abort_restore(format!("cannot create restored tab: {msg}"));
+                    let _ = self
+                        .events
+                        .send(Event::Error(format!("restore tab failed: {msg}")));
+                    self.advance_restore();
                 }
                 Some(Pending::Eval { tag }) => {
                     let _ = self.events.send(Event::Eval {
@@ -1235,13 +1389,15 @@ impl Conn {
         match self.pending.remove(&id) {
             Some(Pending::Attach(tab)) => self.on_attached(tab, &result),
             Some(Pending::History { tab, go }) => self.on_history(&tab, go, &result),
-            Some(Pending::RestoreCreate { index }) => {
-                if let Some(id) = result["targetId"].as_str() {
-                    self.begin_restore_target(index, id);
-                } else {
-                    self.abort_restore("createTarget returned no targetId".to_string());
+            Some(Pending::RestoreCreate { index }) => match result["targetId"].as_str() {
+                Some(id) => self.on_restore_created(index, id),
+                None => {
+                    let _ = self.events.send(Event::Error(
+                        "restore tab failed: Target.createTarget returned no targetId".to_string(),
+                    ));
+                    self.advance_restore();
                 }
-            }
+            },
             Some(Pending::Startup { url, reconnect }) => {
                 self.on_startup(url.as_deref(), reconnect, &result)
             }
@@ -1307,31 +1463,16 @@ impl Conn {
             .as_array()
             .map(|all| {
                 all.iter()
-                    .filter(|info| info["type"] == "page")
+                    .filter(|info| info["type"] == "page" && info["targetId"].is_string())
                     .cloned()
                     .collect()
             })
             .unwrap_or_default();
+        if self.restoring {
+            self.begin_restore(&pages);
+            return;
+        }
         if reconnect {
-            if let Some(saved) = self.restore.as_ref().map(|r| r.saved.clone()) {
-                eprintln!("bloodline: restoring {} tabs", saved.tabs.len());
-                let start = match pages.first().and_then(|info| info["targetId"].as_str()) {
-                    Some(id) => {
-                        self.begin_restore_target(0, id);
-                        1
-                    }
-                    None => 0,
-                };
-                for index in start..saved.tabs.len() {
-                    self.request(
-                        "Target.createTarget",
-                        json!({ "url": "about:blank" }),
-                        None,
-                        Pending::RestoreCreate { index },
-                    );
-                }
-                return;
-            }
             for info in &pages {
                 self.on_target_created(info);
             }
@@ -1362,98 +1503,187 @@ impl Conn {
         }
     }
 
-    fn begin_restore_target(&mut self, index: usize, id: &str) {
-        let Some(saved) = self
+    fn begin_restore(&mut self, pages: &[Value]) {
+        let Some(mut restore) = self.restore.take() else {
+            self.restoring = false;
+            return;
+        };
+        eprintln!("bloodline: restoring {} tabs", restore.saved.tabs.len());
+        for info in pages {
+            self.on_target_created(info);
+        }
+        let total = restore.saved.tabs.len();
+        let reused = pages.len().min(total);
+        for i in 0..reused {
+            let Some(id) = pages[i]["targetId"].as_str().map(str::to_string) else {
+                continue;
+            };
+            let saved = restore.saved.tabs[i].clone();
+            let fresh_url = pages[i]["url"].as_str().unwrap_or("").to_string();
+            let want_url = if saved.url.is_empty() {
+                "about:blank".to_string()
+            } else {
+                saved.url.clone()
+            };
+            let fresh_blank = fresh_url.is_empty() || fresh_url == "about:blank";
+            let want_blank = want_url == "about:blank";
+            if !(want_blank && fresh_blank) && want_url != fresh_url {
+                self.page_call(&id, "Page.navigate", json!({ "url": want_url }));
+            }
+            if let Some(t) = self.tabs.get_mut(&id) {
+                t.url = saved.url.clone();
+                t.title = saved.title.clone();
+                t.restore_pending = !want_blank;
+                t.nav_failed = false;
+            }
+            restore.slots[i] = Some(RestoredTab {
+                id,
+                url: saved.url,
+                title: saved.title,
+            });
+        }
+        for info in pages.iter().skip(reused) {
+            if let Some(id) = info["targetId"].as_str() {
+                self.close_hidden_target(id);
+            }
+        }
+        restore.next_create = reused;
+        let more = restore.next_create < total;
+        self.restore = Some(restore);
+        if more {
+            self.advance_restore();
+        } else {
+            self.finish_restore();
+        }
+    }
+
+    fn close_hidden_target(&mut self, id: &str) {
+        let id = id.to_string();
+        self.tabs.remove(&id);
+        self.order.retain(|t| t != &id);
+        self.by_session.retain(|_, tab| tab != &id);
+        self.queued.remove(&id);
+        if self.active.as_deref() == Some(id.as_str()) {
+            self.active = None;
+        }
+        self.hidden.insert(id.clone());
+        self.request(
+            "Target.closeTarget",
+            json!({ "targetId": id }),
+            None,
+            Pending::None,
+        );
+    }
+
+    fn advance_restore(&mut self) {
+        let next = match self.restore.as_mut() {
+            Some(restore) => {
+                let total = restore.saved.tabs.len();
+                let mut next = None;
+                while restore.next_create < total {
+                    let index = restore.next_create;
+                    restore.next_create += 1;
+                    if restore.slots[index].is_some() {
+                        continue;
+                    }
+                    next = Some((index, restore.saved.tabs[index].url.clone()));
+                    break;
+                }
+                next
+            }
+            None => return,
+        };
+        match next {
+            Some((index, url)) => {
+                self.request(
+                    "Target.createTarget",
+                    json!({ "url": url }),
+                    None,
+                    Pending::RestoreCreate { index },
+                );
+            }
+            None => self.finish_restore(),
+        }
+    }
+
+    fn on_restore_created(&mut self, index: usize, id: &str) {
+        let saved = self
             .restore
             .as_ref()
             .and_then(|r| r.saved.tabs.get(index))
-            .cloned()
-        else {
-            return;
-        };
-        let url = if saved.url.is_empty() {
-            "about:blank".to_string()
-        } else {
-            saved.url.clone()
-        };
-        let id = id.to_string();
-        if let Some(restore) = self.restore.as_mut() {
-            restore.slots[index] = Some(RestoredTab {
-                id: id.clone(),
-                url: url.clone(),
-                title: saved.title.clone(),
-            });
+            .cloned();
+        if let Some(saved) = saved {
+            let want_url = if saved.url.is_empty() {
+                "about:blank".to_string()
+            } else {
+                saved.url.clone()
+            };
+            let id = id.to_string();
+            if let Some(t) = self.tabs.get_mut(&id) {
+                t.url = saved.url.clone();
+                t.title = saved.title.clone();
+                t.restore_pending = want_url != "about:blank";
+                t.nav_failed = false;
+            } else {
+                if !self.order.contains(&id) {
+                    self.order.push(id.clone());
+                }
+                self.tabs.insert(
+                    id.clone(),
+                    Tab {
+                        title: saved.title.clone(),
+                        url: saved.url.clone(),
+                        session: None,
+                        casting: false,
+                        main_frame: None,
+                        restore_pending: want_url != "about:blank",
+                        nav_failed: false,
+                    },
+                );
+                self.request(
+                    "Target.attachToTarget",
+                    json!({ "targetId": id.clone(), "flatten": true }),
+                    None,
+                    Pending::Attach(id.clone()),
+                );
+            }
+            if let Some(restore) = self.restore.as_mut()
+                && let Some(slot) = restore.slots.get_mut(index)
+            {
+                *slot = Some(RestoredTab {
+                    id,
+                    url: saved.url,
+                    title: saved.title,
+                });
+            }
         }
-        self.hidden.insert(id.clone());
-        self.tabs.insert(
-            id.clone(),
-            Tab {
-                title: saved.title,
-                url: url.clone(),
-                session: None,
-                casting: false,
-                main_frame: None,
-                restore_pending: url != "about:blank",
-                nav_failed: false,
-            },
-        );
-        self.request(
-            "Target.attachToTarget",
-            json!({ "targetId": id, "flatten": true }),
-            None,
-            Pending::Attach(id.clone()),
-        );
-        if url != "about:blank" {
-            self.navigate(&id, url);
-        }
+        self.advance_restore();
     }
 
-    fn maybe_finish_restore(&mut self) {
-        let ready = self
-            .restore
-            .as_ref()
-            .is_some_and(|r| r.slots.iter().all(Option::is_some))
-            && self.hidden.is_empty();
-        if !ready {
-            return;
-        }
+    fn finish_restore(&mut self) {
         let Some(restore) = self.restore.take() else {
+            self.restoring = false;
             return;
         };
+        self.restoring = false;
         let mut tabs = Vec::new();
         let mut active = None;
         for (index, slot) in restore.slots.into_iter().enumerate() {
-            let Some(slot) = slot else {
+            let Some(rt) = slot else {
                 continue;
             };
-            let (url, title) = self
-                .tabs
-                .get(&slot.id)
-                .map(|t| (t.url.clone(), t.title.clone()))
-                .unwrap_or((slot.url, slot.title));
             if restore.saved.active_index == Some(index) {
-                active = Some(slot.id.clone());
+                active = Some(rt.id.clone());
             }
-            tabs.push(RestoredTab {
-                id: slot.id,
-                url,
-                title,
-            });
+            tabs.push(rt);
+        }
+        if active.is_none() {
+            active = tabs.first().map(|t| t.id.clone());
         }
         self.order = tabs.iter().map(|t| t.id.clone()).collect();
         self.active = active.clone();
-        self.restoring = false;
-        self.hidden.clear();
         eprintln!("bloodline: restored {} tabs", tabs.len());
         let _ = self.events.send(Event::TabsRestored { tabs, active });
-    }
-
-    fn abort_restore(&mut self, reason: String) {
-        eprintln!("bloodline: restore failed: {reason}");
-        let _ = self.events.send(Event::Error(reason));
-        self.restoring = false;
-        self.restore = None;
-        self.hidden.clear();
     }
 
     fn on_target_created(&mut self, info: &Value) {
@@ -1463,7 +1693,7 @@ impl Conn {
         if info["type"].as_str() != Some("page") {
             return;
         }
-        if self.restoring {
+        if self.hidden.contains(id) {
             return;
         }
         let url = info["url"].as_str().unwrap_or("").to_string();
@@ -1473,18 +1703,31 @@ impl Conn {
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        let placeholder = (url.is_empty() || url == "about:blank")
+            && (title.is_empty() || title == "about:blank");
         if let Some(t) = self.tabs.get_mut(id) {
+            if placeholder && (t.restore_pending || t.nav_failed) {
+                return;
+            }
+            if !placeholder {
+                t.restore_pending = false;
+                t.nav_failed = false;
+            }
             t.url = url.clone();
             t.title = title.clone();
-            let _ = self.events.send(Event::TargetUpdated {
-                id: id.to_string(),
-                url,
-                title,
-            });
+            if !self.restoring {
+                let _ = self.events.send(Event::TargetUpdated {
+                    id: id.to_string(),
+                    url,
+                    title,
+                });
+            }
             return;
         }
         let id = id.to_string();
-        self.order.push(id.clone());
+        if !self.order.contains(&id) {
+            self.order.push(id.clone());
+        }
         self.tabs.insert(
             id.clone(),
             Tab {
@@ -1497,12 +1740,14 @@ impl Conn {
                 nav_failed: false,
             },
         );
-        let _ = self.events.send(Event::TargetCreated {
-            id: id.clone(),
-            url,
-            title,
-            opener,
-        });
+        if !self.restoring {
+            let _ = self.events.send(Event::TargetCreated {
+                id: id.clone(),
+                url,
+                title,
+                opener,
+            });
+        }
         let target = id.clone();
         self.request(
             "Target.attachToTarget",
@@ -1517,6 +1762,9 @@ impl Conn {
             return;
         };
         if info["type"].as_str() != Some("page") {
+            return;
+        }
+        if self.hidden.contains(id) {
             return;
         }
         let url = info["url"].as_str().unwrap_or("").to_string();
@@ -1537,7 +1785,7 @@ impl Conn {
         }
         t.url = url.clone();
         t.title = title.clone();
-        if self.restoring && self.hidden.contains(id) {
+        if self.restoring {
             return;
         }
         let _ = self.events.send(Event::TargetUpdated {
@@ -1548,8 +1796,7 @@ impl Conn {
     }
 
     fn on_target_destroyed(&mut self, id: &str) {
-        if self.restoring && self.hidden.remove(id) {
-            self.abort_restore("a tab closed before it finished restoring".to_string());
+        if self.hidden.remove(id) {
             return;
         }
         self.tabs.remove(id);
@@ -1558,6 +1805,9 @@ impl Conn {
         self.order.retain(|t| t != id);
         if self.active.as_deref() == Some(id) {
             self.active = None;
+        }
+        if self.restoring {
+            return;
         }
         let _ = self
             .events
@@ -1583,6 +1833,18 @@ impl Conn {
         t.session = Some(sid.clone());
         self.by_session.insert(sid.clone(), tab.clone());
         self.request("Page.enable", json!({}), Some(&sid), Pending::None);
+        self.request(
+            "Page.addScriptToEvaluateOnNewDocument",
+            json!({ "source": FOCUS_RING_SCRIPT }),
+            Some(&sid),
+            Pending::None,
+        );
+        self.request(
+            "Runtime.evaluate",
+            json!({ "expression": FOCUS_RING_SCRIPT }),
+            Some(&sid),
+            Pending::None,
+        );
         if let Some((w, h, scale)) = self.viewport {
             set_metrics(self, &sid, w, h, scale);
         }
@@ -1604,8 +1866,6 @@ impl Conn {
             }
         }
         if self.restoring {
-            self.hidden.remove(&tab);
-            self.maybe_finish_restore();
             return;
         }
         if self.active.as_deref() == Some(tab.as_str()) {
@@ -1804,6 +2064,72 @@ mod tests {
         out
     }
 
+    fn sent_json(rx: &mut UnboundedReceiver<String>) -> Vec<Value> {
+        drain(rx)
+            .into_iter()
+            .map(|s| serde_json::from_str::<Value>(&s).expect("sent message is json"))
+            .collect()
+    }
+
+    fn find_sent<'a>(sent: &'a [Value], method: &str) -> Vec<&'a Value> {
+        sent.iter().filter(|m| m["method"] == method).collect()
+    }
+
+    fn drain_events(rx: &std::sync::mpsc::Receiver<Event>) -> Vec<Event> {
+        let mut out = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            out.push(ev);
+        }
+        out
+    }
+
+    fn restore_saved() -> SavedTabs {
+        SavedTabs {
+            tabs: vec![
+                SavedTab {
+                    url: "https://a.test".to_string(),
+                    title: "A".to_string(),
+                },
+                SavedTab {
+                    url: "https://b.test".to_string(),
+                    title: "B".to_string(),
+                },
+                SavedTab {
+                    url: "about:blank".to_string(),
+                    title: "C".to_string(),
+                },
+            ],
+            active_index: Some(1),
+        }
+    }
+
+    fn restore_conn(
+        saved: SavedTabs,
+    ) -> (
+        Conn,
+        UnboundedReceiver<String>,
+        std::sync::mpsc::Receiver<Event>,
+    ) {
+        let (mut conn, out_rx, ev_rx) = test_conn();
+        conn.restoring = true;
+        conn.restore = Some(Restore::new(saved));
+        (conn, out_rx, ev_rx)
+    }
+
+    fn assert_no_restore_tab_events(events: &[Event]) {
+        for ev in events {
+            assert!(
+                !matches!(
+                    ev,
+                    Event::TargetCreated { .. }
+                        | Event::TargetUpdated { .. }
+                        | Event::TabsRestored { .. }
+                ),
+                "unexpected tab event during restore: {ev:?}"
+            );
+        }
+    }
+
     #[test]
     fn connect_parsing_prefers_ws_urls_and_splits_host_port() {
         assert_eq!(
@@ -1924,6 +2250,46 @@ mod tests {
     }
 
     #[test]
+    fn attach_installs_focus_ring_for_current_and_future_documents() {
+        let (mut conn, mut out_rx, _ev_rx) = test_conn();
+        conn.on_target_created(&json!({
+            "targetId": "t1", "type": "page", "url": "https://a.test", "title": "A"
+        }));
+        let _ = drain(&mut out_rx);
+        conn.on_attached("t1".to_string(), &json!({ "sessionId": "s1" }));
+        let sent = drain(&mut out_rx);
+        for (method, reason) in [
+            (
+                "Page.addScriptToEvaluateOnNewDocument",
+                "new documents need the focus-ring script before the page script runs",
+            ),
+            (
+                "Runtime.evaluate",
+                "a restored or already loaded document needs the focus-ring script applied immediately",
+            ),
+        ] {
+            let message = sent
+                .iter()
+                .find(|m| m.contains(method) && m.contains("\"sessionId\":\"s1\""))
+                .unwrap_or_else(|| panic!("{method} was not sent: {reason}"));
+            assert!(
+                message.contains("bloodline-focus") && message.contains(":focus-visible"),
+                "{method} is missing the layered focus-ring default: {reason}"
+            );
+            assert!(
+                message.contains("focusin")
+                    && message.contains("focusout")
+                    && message.contains("composedPath")
+                    && message.contains("boxShadow")
+                    && message.contains("shadowRoot.activeElement")
+                    && message.contains("ShadowRoot")
+                    && message.contains("outline-offset"),
+                "{method} is missing the shadow-root and explicit-outline fallback: {reason}"
+            );
+        }
+    }
+
+    #[test]
     fn reconnect_startup_reattaches_without_navigating_or_creating() {
         let (mut conn, mut out_rx, ev_rx) = test_conn();
         conn.on_startup(
@@ -1999,10 +2365,231 @@ mod tests {
     }
 
     #[test]
-    fn reconnect_restores_saved_tabs_in_order_and_announces_once() {
-        let (mut conn, mut out_rx, ev_rx) = test_conn();
-        conn.restoring = true;
-        conn.restore = Some(Restore::new(SavedTabs {
+    fn reconnect_restore_reuses_fresh_target_navigates_and_chains_creates() {
+        let (mut conn, mut out_rx, ev_rx) = restore_conn(restore_saved());
+        conn.on_startup(
+            None,
+            true,
+            &json!({ "targetInfos": [
+                { "targetId": "fresh0", "type": "page", "url": "about:blank", "title": "" }
+            ] }),
+        );
+
+        let sent = sent_json(&mut out_rx);
+        let attaches = find_sent(&sent, "Target.attachToTarget");
+        assert_eq!(attaches.len(), 1);
+        assert_eq!(attaches[0]["params"]["targetId"], "fresh0");
+        let attach_id = attaches[0]["id"].as_u64().unwrap();
+        let creates = find_sent(&sent, "Target.createTarget");
+        assert_eq!(creates.len(), 1, "only one create may be in flight");
+        assert_eq!(creates[0]["params"]["url"], "https://b.test");
+        let create_b_id = creates[0]["id"].as_u64().unwrap();
+        assert!(
+            find_sent(&sent, "Page.navigate").is_empty(),
+            "reused navigation queues until attach"
+        );
+        assert_no_restore_tab_events(&drain_events(&ev_rx));
+
+        conn.on_response(
+            attach_id,
+            &json!({ "result": { "sessionId": "s0" } }),
+            &mut None,
+        );
+        let sent = sent_json(&mut out_rx);
+        let navs = find_sent(&sent, "Page.navigate");
+        assert_eq!(navs.len(), 1);
+        assert_eq!(navs[0]["params"]["url"], "https://a.test");
+        assert_eq!(navs[0]["sessionId"], "s0");
+        assert_no_restore_tab_events(&drain_events(&ev_rx));
+
+        conn.on_target_created(&json!({
+            "targetId": "t_b", "type": "page", "url": "about:blank", "title": ""
+        }));
+        let sent = sent_json(&mut out_rx);
+        let attaches = find_sent(&sent, "Target.attachToTarget");
+        assert_eq!(attaches.len(), 1);
+        assert_eq!(attaches[0]["params"]["targetId"], "t_b");
+        assert_no_restore_tab_events(&drain_events(&ev_rx));
+
+        conn.on_response(
+            create_b_id,
+            &json!({ "result": { "targetId": "t_b" } }),
+            &mut None,
+        );
+        let sent = sent_json(&mut out_rx);
+        let creates = find_sent(&sent, "Target.createTarget");
+        assert_eq!(
+            creates.len(),
+            1,
+            "next create waits for the previous response"
+        );
+        assert_eq!(creates[0]["params"]["url"], "about:blank");
+        let create_c_id = creates[0]["id"].as_u64().unwrap();
+        assert!(
+            drain_events(&ev_rx)
+                .iter()
+                .all(|ev| !matches!(ev, Event::TabsRestored { .. }))
+        );
+
+        conn.on_response(
+            create_c_id,
+            &json!({ "result": { "targetId": "t_c" } }),
+            &mut None,
+        );
+        let sent = sent_json(&mut out_rx);
+        assert!(find_sent(&sent, "Target.createTarget").is_empty());
+        assert!(
+            find_sent(&sent, "Target.attachToTarget")
+                .iter()
+                .any(|m| m["params"]["targetId"] == "t_c")
+        );
+
+        let events = drain_events(&ev_rx);
+        assert!(
+            events.iter().all(|ev| !matches!(
+                ev,
+                Event::TargetCreated { .. } | Event::TargetUpdated { .. }
+            )),
+            "fresh engine targets must stay hidden until TabsRestored"
+        );
+        let (tabs, active) = events
+            .iter()
+            .find_map(|ev| match ev {
+                Event::TabsRestored { tabs, active } => Some((tabs.clone(), active.clone())),
+                _ => None,
+            })
+            .expect("TabsRestored must be emitted");
+        assert_eq!(
+            tabs,
+            vec![
+                RestoredTab {
+                    id: "fresh0".to_string(),
+                    url: "https://a.test".to_string(),
+                    title: "A".to_string(),
+                },
+                RestoredTab {
+                    id: "t_b".to_string(),
+                    url: "https://b.test".to_string(),
+                    title: "B".to_string(),
+                },
+                RestoredTab {
+                    id: "t_c".to_string(),
+                    url: "about:blank".to_string(),
+                    title: "C".to_string(),
+                },
+            ]
+        );
+        assert_eq!(active, Some("t_b".to_string()));
+        assert!(!conn.restoring);
+        assert!(conn.restore.is_none());
+        assert_eq!(
+            conn.order,
+            vec!["fresh0".to_string(), "t_b".to_string(), "t_c".to_string()]
+        );
+        assert_eq!(conn.active.as_deref(), Some("t_b"));
+        assert_eq!(conn.tabs.len(), 3);
+    }
+
+    #[test]
+    fn reconnect_restore_closes_extra_fresh_targets_and_hides_their_events() {
+        let (mut conn, mut out_rx, ev_rx) = restore_conn(SavedTabs {
+            tabs: vec![SavedTab {
+                url: "https://a.test".to_string(),
+                title: "A".to_string(),
+            }],
+            active_index: None,
+        });
+        conn.on_startup(
+            None,
+            true,
+            &json!({ "targetInfos": [
+                { "targetId": "fresh0", "type": "page", "url": "about:blank", "title": "" },
+                { "targetId": "extra1", "type": "page", "url": "about:blank", "title": "" },
+                { "targetId": "extra2", "type": "page", "url": "about:blank", "title": "" }
+            ] }),
+        );
+        let sent = sent_json(&mut out_rx);
+        assert!(find_sent(&sent, "Target.createTarget").is_empty());
+        assert!(find_sent(&sent, "Page.navigate").is_empty());
+        let closes: Vec<&str> = find_sent(&sent, "Target.closeTarget")
+            .iter()
+            .filter_map(|m| m["params"]["targetId"].as_str())
+            .collect();
+        assert_eq!(closes, vec!["extra1", "extra2"]);
+        assert_eq!(
+            conn.tabs.keys().cloned().collect::<Vec<_>>(),
+            vec!["fresh0".to_string()]
+        );
+        assert_eq!(conn.order, vec!["fresh0".to_string()]);
+        assert!(conn.hidden.contains("extra1") && conn.hidden.contains("extra2"));
+        let events = drain_events(&ev_rx);
+        match events.as_slice() {
+            [Event::TabsRestored { tabs, active }] => {
+                assert_eq!(
+                    tabs,
+                    &vec![RestoredTab {
+                        id: "fresh0".to_string(),
+                        url: "https://a.test".to_string(),
+                        title: "A".to_string(),
+                    }]
+                );
+                assert_eq!(active.as_deref(), Some("fresh0"));
+            }
+            other => panic!("expected only TabsRestored, got {other:?}"),
+        }
+        assert!(!conn.restoring);
+
+        conn.on_target_destroyed("extra1");
+        assert!(drain_events(&ev_rx).is_empty());
+        assert!(!conn.hidden.contains("extra1"));
+        conn.on_target_created(&json!({
+            "targetId": "extra2", "type": "page", "url": "about:blank", "title": ""
+        }));
+        assert!(sent_json(&mut out_rx).is_empty());
+        assert!(drain_events(&ev_rx).is_empty());
+    }
+
+    #[test]
+    fn reconnect_restore_skips_navigation_for_blank_fresh_target() {
+        let (mut conn, mut out_rx, ev_rx) = restore_conn(SavedTabs {
+            tabs: vec![SavedTab {
+                url: "about:blank".to_string(),
+                title: "New Tab".to_string(),
+            }],
+            active_index: None,
+        });
+        conn.on_startup(
+            None,
+            true,
+            &json!({ "targetInfos": [
+                { "targetId": "fresh0", "type": "page", "url": "about:blank", "title": "" }
+            ] }),
+        );
+        let sent = sent_json(&mut out_rx);
+        assert!(find_sent(&sent, "Target.createTarget").is_empty());
+        let attaches = find_sent(&sent, "Target.attachToTarget");
+        assert_eq!(attaches.len(), 1);
+        let attach_id = attaches[0]["id"].as_u64().unwrap();
+        match drain_events(&ev_rx).as_slice() {
+            [Event::TabsRestored { tabs, active }] => {
+                assert_eq!(tabs[0].url, "about:blank");
+                assert_eq!(tabs[0].title, "New Tab");
+                assert_eq!(active.as_deref(), Some("fresh0"));
+            }
+            other => panic!("expected TabsRestored, got {other:?}"),
+        }
+        conn.on_response(
+            attach_id,
+            &json!({ "result": { "sessionId": "s0" } }),
+            &mut None,
+        );
+        let sent = sent_json(&mut out_rx);
+        assert!(find_sent(&sent, "Page.navigate").is_empty());
+    }
+
+    #[test]
+    fn restore_create_error_emits_error_and_omits_failed_slot() {
+        let (mut conn, mut out_rx, ev_rx) = restore_conn(SavedTabs {
             tabs: vec![
                 SavedTab {
                     url: "https://a.test".to_string(),
@@ -2012,76 +2599,166 @@ mod tests {
                     url: "https://b.test".to_string(),
                     title: "B".to_string(),
                 },
-                SavedTab {
-                    url: "about:blank".to_string(),
-                    title: "".to_string(),
-                },
             ],
-            active_index: Some(1),
-        }));
+            active_index: Some(0),
+        });
+        conn.on_startup(None, true, &json!({ "targetInfos": [] }));
+        let sent = sent_json(&mut out_rx);
+        let creates = find_sent(&sent, "Target.createTarget");
+        assert_eq!(creates.len(), 1);
+        assert_eq!(creates[0]["params"]["url"], "https://a.test");
+        let first_id = creates[0]["id"].as_u64().unwrap();
+
+        conn.on_response(
+            first_id,
+            &json!({ "error": { "message": "boom" } }),
+            &mut None,
+        );
+        let events = drain_events(&ev_rx);
+        assert!(
+            matches!(events.as_slice(), [Event::Error(msg)] if msg == "restore tab failed: boom"),
+            "{events:?}"
+        );
+        let sent = sent_json(&mut out_rx);
+        let creates = find_sent(&sent, "Target.createTarget");
+        assert_eq!(creates.len(), 1);
+        assert_eq!(creates[0]["params"]["url"], "https://b.test");
+        let second_id = creates[0]["id"].as_u64().unwrap();
+        assert!(conn.restoring);
+
+        conn.on_response(
+            second_id,
+            &json!({ "result": { "targetId": "t_b" } }),
+            &mut None,
+        );
+        let events = drain_events(&ev_rx);
+        let (tabs, active) = events
+            .iter()
+            .find_map(|ev| match ev {
+                Event::TabsRestored { tabs, active } => Some((tabs.clone(), active.clone())),
+                _ => None,
+            })
+            .expect("TabsRestored after a partial failure");
+        assert_eq!(
+            tabs,
+            vec![RestoredTab {
+                id: "t_b".to_string(),
+                url: "https://b.test".to_string(),
+                title: "B".to_string(),
+            }]
+        );
+        assert_eq!(
+            active,
+            Some("t_b".to_string()),
+            "failed active slot falls back to the first restored tab"
+        );
+        assert!(!conn.restoring);
+        assert!(conn.restore.is_none());
+
+        let (mut conn, mut out_rx, ev_rx) = restore_conn(SavedTabs {
+            tabs: vec![SavedTab {
+                url: "https://a.test".to_string(),
+                title: "A".to_string(),
+            }],
+            active_index: Some(0),
+        });
+        conn.on_startup(None, true, &json!({ "targetInfos": [] }));
+        let sent = sent_json(&mut out_rx);
+        let first_id = find_sent(&sent, "Target.createTarget")[0]["id"]
+            .as_u64()
+            .unwrap();
+        conn.on_response(
+            first_id,
+            &json!({ "error": { "message": "boom" } }),
+            &mut None,
+        );
+        let events = drain_events(&ev_rx);
+        assert!(
+            events
+                .iter()
+                .any(|ev| matches!(ev, Event::Error(msg) if msg == "restore tab failed: boom"))
+        );
+        assert!(events.iter().any(|ev| matches!(
+            ev,
+            Event::TabsRestored { tabs, active } if tabs.is_empty() && active.is_none()
+        )));
+        assert!(!conn.restoring);
+    }
+
+    #[test]
+    fn empty_snapshot_falls_back_to_reconnect_discovery() {
+        let tabs: HashMap<TabId, Tab> = HashMap::new();
+        assert!(snapshot_tabs(&[], &tabs, None).is_none());
+
+        let (mut conn, mut out_rx, ev_rx) = test_conn();
+        assert!(!conn.restoring);
         conn.on_startup(
             None,
             true,
             &json!({ "targetInfos": [
-                { "targetId": "f1", "type": "page", "url": "about:blank", "title": "" }
+                { "targetId": "fresh0", "type": "page", "url": "about:blank", "title": "" }
             ] }),
         );
-        let sent = drain(&mut out_rx);
+        let sent = sent_json(&mut out_rx);
         assert!(
-            sent.iter()
-                .any(|m| m.contains("Target.attachToTarget") && m.contains("f1"))
+            find_sent(&sent, "Target.attachToTarget")
+                .iter()
+                .any(|m| m["params"]["targetId"] == "fresh0")
         );
-        assert_eq!(
-            sent.iter()
-                .filter(|m| m.contains("Target.createTarget"))
-                .count(),
-            2
+        assert!(find_sent(&sent, "Target.createTarget").is_empty());
+        let events = drain_events(&ev_rx);
+        assert!(
+            matches!(events.as_slice(), [Event::TargetCreated { id, .. }] if id == "fresh0"),
+            "{events:?}"
         );
-        assert!(!sent.iter().any(|m| m.contains("Page.navigate")));
+        assert!(
+            !events
+                .iter()
+                .any(|ev| matches!(ev, Event::TabsRestored { .. }))
+        );
+    }
 
-        conn.on_target_created(&json!({
-            "targetId": "n2", "type": "page", "url": "about:blank", "title": ""
-        }));
-        conn.on_target_created(&json!({
-            "targetId": "n3", "type": "page", "url": "about:blank", "title": ""
-        }));
-        assert!(drain(&mut out_rx).is_empty());
-        assert!(matches!(
-            ev_rx.try_recv(),
-            Err(std::sync::mpsc::TryRecvError::Empty)
-        ));
-
-        conn.on_response(2, &json!({ "result": { "targetId": "n2" } }), &mut None);
-        conn.on_response(3, &json!({ "result": { "targetId": "n3" } }), &mut None);
-        conn.on_response(1, &json!({ "result": { "sessionId": "s1" } }), &mut None);
-        conn.on_response(4, &json!({ "result": { "sessionId": "s2" } }), &mut None);
-        assert!(matches!(
-            ev_rx.try_recv(),
-            Err(std::sync::mpsc::TryRecvError::Empty)
-        ));
-        conn.on_response(5, &json!({ "result": { "sessionId": "s3" } }), &mut None);
-
-        match ev_rx.try_recv() {
-            Ok(Event::TabsRestored { tabs, active }) => {
-                let ids: Vec<&str> = tabs.iter().map(|t| t.id.as_str()).collect();
-                assert_eq!(ids, vec!["f1", "n2", "n3"]);
-                assert_eq!(active.as_deref(), Some("n2"));
-            }
-            other => panic!("expected TabsRestored, got {other:?}"),
+    #[test]
+    fn snapshot_follows_updates_destroy_and_missing_active() {
+        let (mut conn, _out_rx, _ev_rx) = test_conn();
+        for (id, url, title) in [
+            ("t1", "https://a.test", "A"),
+            ("t2", "https://b.test", "B"),
+            ("t3", "https://c.test", "C"),
+        ] {
+            conn.on_target_created(&json!({
+                "targetId": id, "type": "page", "url": url, "title": title
+            }));
         }
-        assert!(!conn.restoring);
-        assert!(conn.restore.is_none());
-        assert_eq!(conn.order, vec!["f1", "n2", "n3"]);
-        assert_eq!(conn.active.as_deref(), Some("n2"));
-        assert_eq!(conn.tabs.len(), 3);
+        conn.on_target_updated(&json!({
+            "targetId": "t3", "type": "page", "url": "https://c.test/new", "title": "C2"
+        }));
+        conn.on_target_destroyed("t2");
+        conn.activate("t3");
+        let saved =
+            snapshot_tabs(&conn.order, &conn.tabs, conn.active.as_deref()).expect("snapshot");
+        assert_eq!(
+            saved.tabs,
+            vec![
+                SavedTab {
+                    url: "https://a.test".to_string(),
+                    title: "A".to_string(),
+                },
+                SavedTab {
+                    url: "https://c.test/new".to_string(),
+                    title: "C2".to_string(),
+                },
+            ]
+        );
+        assert_eq!(saved.active_index, Some(1));
+        assert_eq!(conn.order, vec!["t1".to_string(), "t3".to_string()]);
 
-        let sent = drain(&mut out_rx);
-        let joined = sent.join("\n");
-        assert!(joined.contains("Page.navigate") && joined.contains("https://a.test"));
-        assert!(joined.contains("Page.navigate") && joined.contains("https://b.test"));
-        assert!(
-            sent.iter()
-                .any(|m| m.contains("Page.enable") && m.contains("s2"))
+        conn.activate("gone");
+        let saved =
+            snapshot_tabs(&conn.order, &conn.tabs, conn.active.as_deref()).expect("snapshot");
+        assert_eq!(
+            saved.active_index, None,
+            "active id missing from the list falls back to the first tab"
         );
     }
 

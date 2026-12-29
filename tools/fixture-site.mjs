@@ -29,6 +29,8 @@ const index = page('fixture index', `
     <li><a href="/slow">slow page</a></li>
     <li><a href="/download">download</a></li>
     <li><a href="/fail">failing navigation</a></li>
+    <li><a href="/no-outline">no outline page</a></li>
+    <li><a href="/shadow">shadow root page</a></li>
   </ul>`);
 
 const static1 = page('Static fixture', `
@@ -139,6 +141,54 @@ const download = page('Download fixture', `
   <p><a id="dl" download="fixture.txt" href="/download/fixture.txt">download fixture.txt</a></p>
   <p><a href="/">index</a></p>`);
 
+const noOutline = page('No outline fixture', `
+  <h1>no outline fixture</h1>
+  <p>page CSS removes every focus outline. the shell focus fallback should still draw a ring.</p>
+  <div class="box">
+    <p><label>text <input id="no-outline-input" autocomplete="off"></label></p>
+    <p><button id="no-outline-button" type="button">press me</button></p>
+    <p><a id="no-outline-link" href="#no-outline-link">focusable link</a></p>
+    <p>activations: <span id="no-outline-count">0</span> | typed: <span id="no-outline-mirror"></span></p>
+  </div>
+  <script>
+    let noOutlineCount = 0;
+    const noOutlineOut = document.getElementById('no-outline-count');
+    const bump = () => { noOutlineOut.textContent = String(++noOutlineCount); };
+    document.getElementById('no-outline-input').addEventListener('input', (e) => {
+      document.getElementById('no-outline-mirror').textContent = e.target.value;
+    });
+    document.getElementById('no-outline-button').addEventListener('click', bump);
+    document.getElementById('no-outline-link').addEventListener('click', (e) => { e.preventDefault(); bump(); });
+  </script>
+  <p><a href="/">index</a></p>`, '<style>*:focus, *:focus-visible { outline: none !important; }</style>');
+
+const shadow = page('Shadow fixture', `
+  <h1>shadow fixture</h1>
+  <p>controls inside an open shadow root. the shell focus fallback should outline them on keyboard focus.</p>
+  <div class="box">
+    <x-field></x-field>
+  </div>
+  <p><a href="/">index</a></p>
+  <script>
+    customElements.define('x-field', class extends HTMLElement {
+      constructor() {
+        super();
+        const root = this.attachShadow({ mode: 'open' });
+        root.innerHTML = '<style>label{display:block;margin:8px 0}</style>'
+          + '<label>shadow text <input id="s-input" autocomplete="off"></label>'
+          + '<label><button id="s-button" type="button">shadow button</button></label>'
+          + '<label><a id="s-link" href="#shadow-link">shadow link</a></label>'
+          + '<p>activations: <span id="s-count">0</span> | typed: <span id="s-mirror"></span></p>';
+        let count = 0;
+        const out = root.getElementById('s-count');
+        const mirror = root.getElementById('s-mirror');
+        root.getElementById('s-input').addEventListener('input', (e) => { mirror.textContent = e.target.value; });
+        root.getElementById('s-button').addEventListener('click', () => { out.textContent = String(++count); });
+        root.getElementById('s-link').addEventListener('click', (e) => { e.preventDefault(); out.textContent = String(++count); });
+      }
+    });
+  </script>`);
+
 const handler = (req, res) => {
   const url = new URL(req.url, `http://${HOST}:${PORT}`);
   const p = url.pathname;
@@ -184,6 +234,8 @@ const handler = (req, res) => {
     return;
   }
   if (p === '/download') return send(200, download);
+  if (p === '/no-outline') return send(200, noOutline);
+  if (p === '/shadow') return send(200, shadow);
   if (p === '/download/fixture.txt') {
     return send(200, 'bloodline fixture download\n', 'text/plain; charset=utf-8', {
       'content-disposition': 'attachment; filename="fixture.txt"',

@@ -2,6 +2,7 @@ mod app;
 mod cdp;
 mod engine;
 mod nav;
+mod perf;
 mod settings;
 mod store;
 
