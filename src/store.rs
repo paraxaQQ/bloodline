@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 
 const MAX_HISTORY: usize = 5000;
 const MAX_BOOKMARKS: usize = 1000;
+const MAX_DOWNLOADS: usize = 200;
 
 #[derive(Clone, Debug)]
 pub struct HistoryEntry {
@@ -34,13 +35,25 @@ pub struct SessionState {
     pub active: Option<usize>,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct DownloadRecord {
+    pub filename: String,
+    pub path: String,
+    pub state: String,
+    pub received: u64,
+    pub total: u64,
+    pub added_ms: u64,
+}
+
 pub struct Store {
     dir: PathBuf,
     pub history: Vec<HistoryEntry>,
     pub session: SessionState,
     pub bookmarks: Vec<Bookmark>,
+    pub downloads: Vec<DownloadRecord>,
     history_dirty: bool,
     bookmarks_dirty: bool,
+    downloads_dirty: bool,
 }
 
 impl Store {
@@ -51,13 +64,16 @@ impl Store {
         let history = load_history(&dir.join("history.json"));
         let session = load_session(&dir.join("session.json"));
         let bookmarks = load_bookmarks(&dir.join("bookmarks.json"));
+        let downloads = load_downloads(&dir.join("downloads.json"));
         Self {
             dir,
             history,
             session,
             bookmarks,
+            downloads,
             history_dirty: false,
             bookmarks_dirty: false,
+            downloads_dirty: false,
         }
     }
 
@@ -97,6 +113,47 @@ impl Store {
             self.bookmarks_dirty = false;
             write_bookmarks(&self.dir.join("bookmarks.json"), &self.bookmarks);
         }
+        if self.downloads_dirty {
+            self.downloads_dirty = false;
+            write_downloads(&self.dir.join("downloads.json"), &self.downloads);
+        }
+    }
+
+    pub fn record_download(
+        &mut self,
+        filename: &str,
+        path: &str,
+        received: u64,
+        total: u64,
+        state: &str,
+    ) -> bool {
+        if path.is_empty() {
+            return false;
+        }
+        if let Some(d) = self.downloads.iter_mut().find(|d| d.path == path) {
+            if d.state == state && d.received == received && d.total == total {
+                return false;
+            }
+            d.filename = filename.to_string();
+            d.state = state.to_string();
+            d.received = received;
+            d.total = total;
+        } else {
+            self.downloads.push(DownloadRecord {
+                filename: filename.to_string(),
+                path: path.to_string(),
+                state: state.to_string(),
+                received,
+                total,
+                added_ms: now_ms(),
+            });
+            if self.downloads.len() > MAX_DOWNLOADS {
+                let excess = self.downloads.len() - MAX_DOWNLOADS;
+                self.downloads.drain(..excess);
+            }
+        }
+        self.downloads_dirty = true;
+        true
     }
 
     pub fn is_bookmarked(&self, url: &str) -> bool {
@@ -308,6 +365,50 @@ fn load_bookmarks(path: &Path) -> Vec<Bookmark> {
     out
 }
 
+fn load_downloads(path: &Path) -> Vec<DownloadRecord> {
+    let text = match fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(e) => {
+            eprintln!("bloodline: cannot read {}: {e}", path.display());
+            return Vec::new();
+        }
+    };
+    let value: Value = match serde_json::from_str(&text) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!(
+                "bloodline: {} is corrupt ({e}); starting with empty downloads",
+                path.display()
+            );
+            let _ = fs::rename(path, path.with_extension("json.bak"));
+            return Vec::new();
+        }
+    };
+    let mut out = Vec::new();
+    if let Some(items) = value["downloads"].as_array() {
+        for item in items {
+            let (Some(filename), Some(path)) = (item["filename"].as_str(), item["path"].as_str())
+            else {
+                continue;
+            };
+            out.push(DownloadRecord {
+                filename: filename.to_string(),
+                path: path.to_string(),
+                state: item["state"].as_str().unwrap_or("completed").to_string(),
+                received: item["received"].as_u64().unwrap_or(0),
+                total: item["total"].as_u64().unwrap_or(0),
+                added_ms: item["added_ms"].as_u64().unwrap_or(0),
+            });
+        }
+    }
+    if out.len() > MAX_DOWNLOADS {
+        let excess = out.len() - MAX_DOWNLOADS;
+        out.drain(..excess);
+    }
+    out
+}
+
 fn write_history(path: &Path, history: &[HistoryEntry]) {
     let items: Vec<Value> = history
         .iter()
@@ -322,6 +423,23 @@ fn write_bookmarks(path: &Path, bookmarks: &[Bookmark]) {
         .map(|b| json!({ "url": b.url, "title": b.title, "added_ms": b.added_ms }))
         .collect();
     write_json(path, &json!({ "version": 1, "bookmarks": items }));
+}
+
+fn write_downloads(path: &Path, downloads: &[DownloadRecord]) {
+    let items: Vec<Value> = downloads
+        .iter()
+        .map(|d| {
+            json!({
+                "filename": d.filename,
+                "path": d.path,
+                "state": d.state,
+                "received": d.received,
+                "total": d.total,
+                "added_ms": d.added_ms
+            })
+        })
+        .collect();
+    write_json(path, &json!({ "version": 1, "downloads": items }));
 }
 
 fn write_json(path: &Path, value: &Value) {
@@ -605,6 +723,36 @@ mod tests {
         assert_eq!(store.bookmarks[0].url, "https://example.com/1000");
         assert!(!store.is_bookmarked("https://example.com/0"));
         assert!(store.is_bookmarked("https://example.com/1"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn downloads_round_trip_and_dedupe_by_path() {
+        let dir = temp_dir("downloads");
+        let mut store = Store::open(dir.clone());
+        assert!(store.downloads.is_empty());
+        assert!(!store.record_download("a.txt", "", 0, 0, "completed"));
+        assert!(store.record_download("a.txt", "/tmp/a.txt", 10, 10, "completed"));
+        assert!(!store.record_download("a.txt", "/tmp/a.txt", 10, 10, "completed"));
+        assert!(store.record_download("a.txt", "/tmp/a.txt", 12, 12, "completed"));
+        assert!(store.record_download("b.txt", "/tmp/b.txt", 5, 5, "completed"));
+        assert_eq!(store.downloads.len(), 2);
+        assert_eq!(store.downloads[0].received, 12);
+        store.flush();
+        let reloaded = Store::open(dir.clone());
+        assert_eq!(reloaded.downloads.len(), 2);
+        assert_eq!(reloaded.downloads[0].filename, "a.txt");
+        assert_eq!(reloaded.downloads[1].path, "/tmp/b.txt");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn corrupt_downloads_is_moved_aside() {
+        let dir = temp_dir("downloads-corrupt");
+        fs::write(dir.join("downloads.json"), "{not json").unwrap();
+        let store = Store::open(dir.clone());
+        assert!(store.downloads.is_empty());
+        assert!(dir.join("downloads.json.bak").exists());
         fs::remove_dir_all(dir).unwrap();
     }
 }

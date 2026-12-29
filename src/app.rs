@@ -335,6 +335,7 @@ fn ctx_probe_result(
 }
 const FIND_CLEAR_SCRIPT: &str = "(() => { window.__blf = null; const s = window.getSelection(); if (s) s.removeAllRanges(); return ''; })()";
 
+#[derive(Clone)]
 struct DownloadItem {
     guid: String,
     filename: String,
@@ -596,6 +597,19 @@ impl App {
         data_dir: std::path::PathBuf,
     ) -> Self {
         cc.egui_ctx.set_visuals(egui::Visuals::light());
+        let store = Store::open(data_dir);
+        let downloads: Vec<DownloadItem> = store
+            .downloads
+            .iter()
+            .map(|d| DownloadItem {
+                guid: String::new(),
+                filename: d.filename.clone(),
+                received: d.received,
+                total: d.total,
+                state: d.state.clone(),
+                path: (!d.path.is_empty()).then(|| d.path.clone()),
+            })
+            .collect();
         Self {
             tx,
             rx,
@@ -618,9 +632,9 @@ impl App {
             buttons: 0,
             last_click: None,
             window_title: String::new(),
-            store: Store::open(data_dir),
+            store,
             show_side_panel: false,
-            downloads: Vec::new(),
+            downloads,
             find: FindState {
                 open: false,
                 query: String::new(),
@@ -1150,6 +1164,15 @@ impl App {
                         if path.is_some() {
                             d.path = path;
                         }
+                    }
+                    if let Some(d) = self.downloads.iter().find(|d| d.guid == guid).cloned()
+                        && matches!(d.state.as_str(), "completed" | "canceled" | "interrupted")
+                        && let Some(path) = d.path.as_deref()
+                        && self
+                            .store
+                            .record_download(&d.filename, path, d.received, d.total, &d.state)
+                    {
+                        self.store.flush();
                     }
                 }
                 CdpEvent::Eval { tag, value, error } => {
@@ -1780,6 +1803,12 @@ impl eframe::App for App {
                 {
                     want_toggle_bookmark = true;
                 }
+                if let Some((label, color)) = active_url.as_deref().and_then(security_label) {
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(label).size(11.0).color(color))
+                            .selectable(false),
+                    );
+                }
                 let resp = ui.add(
                     egui::TextEdit::singleline(&mut omnibox)
                         .id(omnibox_id)
@@ -1917,7 +1946,7 @@ impl eframe::App for App {
                     ui.strong("downloads");
                     if downloads.is_empty() {
                         ui.add(egui::Label::new(
-                            egui::RichText::new("none this session")
+                            egui::RichText::new("no downloads")
                                 .size(11.0)
                                 .color(Color32::GRAY),
                         ));
@@ -2457,6 +2486,16 @@ impl Drop for App {
 
 fn is_http_url(url: &str) -> bool {
     url.starts_with("http://") || url.starts_with("https://")
+}
+
+fn security_label(url: &str) -> Option<(&'static str, Color32)> {
+    if url.starts_with("https://") {
+        Some(("secure", Color32::from_rgb(60, 118, 61)))
+    } else if url.starts_with("http://") {
+        Some(("not secure", Color32::from_rgb(180, 95, 20)))
+    } else {
+        None
+    }
 }
 
 fn truncate_chars(s: &str, max: usize) -> String {
@@ -3434,5 +3473,14 @@ mod tests {
             Some(page_id),
             "page focus must stick after the modal layer is gone"
         );
+    }
+
+    #[test]
+    fn security_label_reflects_scheme() {
+        use super::security_label;
+        assert_eq!(security_label("https://example.com/").map(|x| x.0), Some("secure"));
+        assert_eq!(security_label("http://127.0.0.1:8765/").map(|x| x.0), Some("not secure"));
+        assert_eq!(security_label("about:blank"), None);
+        assert_eq!(security_label(""), None);
     }
 }

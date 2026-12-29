@@ -12,7 +12,8 @@ a lightweight desktop browser shell in rust around [blood-browser](https://blood
 - page `alert`, `confirm` and `prompt` dialogs open a modal in the shell and return the answer to the page; leave-page prompts use the same modal if the engine sends one. Tab / Shift+Tab cycle the dialog controls with a visible ring, the default button or prompt field is focused immediately, the closing key or click does not fall through to the page, and focus returns to the page afterwards
 - omnibox: full urls pass through, bare hosts default to https, and localhost, ip literals and bare host:port names default to http; everything else searches
 - history log in `history.json` (data dir) with a side panel (history button or ctrl+h), click an entry to open it
-- downloads through `Browser.setDownloadBehavior`, listed in the side panel and the status bar
+- downloads through `Browser.setDownloadBehavior`, listed in the side panel and status bar, finished entries kept in `downloads.json`
+- the omnibox shows `secure` for https pages and `not secure` for http pages
 - status bar shows connection and loading state on the left and cpu plus working-set memory of the shell process on the right
 - bookmarks in `bookmarks.json` with a toolbar toggle (ctrl+d) and the side panel, click an entry to open it
 - per-tab zoom (ctrl+= / ctrl+- / ctrl+0), shown in the status bar when not at 100%
@@ -23,7 +24,7 @@ a lightweight desktop browser shell in rust around [blood-browser](https://blood
 - other shortcuts: ctrl+l, ctrl+t, ctrl+w, ctrl+shift+t (reopen the last closed tab url), ctrl+r, ctrl+tab, alt+left/right, ctrl+d, ctrl+=, ctrl+-, ctrl+0
 - cookies and localStorage persist through the engine's `--user-data-dir`
 
-shell-owned files live in the data dir (`--data-dir`, default `%LOCALAPPDATA%\bloodline` or `~/.local/share/bloodline`): `history.json`, `bookmarks.json`, `session.json`, `settings.json`. downloads go to `--download-dir` as the engine sees that path (wsl needs a linux path like `/mnt/c/Users/you/Downloads`).
+shell-owned files live in the data dir (`--data-dir`, default `%LOCALAPPDATA%\bloodline` or `~/.local/share/bloodline`): `history.json`, `bookmarks.json`, `session.json`, `settings.json`, `downloads.json`. downloads go to `--download-dir` as the engine sees that path (wsl needs a linux path like `/mnt/c/Users/you/Downloads`).
 
 ## run
 
@@ -59,6 +60,6 @@ target\release\bloodline.exe --engine "wsl.exe --exec /home/you/.local/bin/blood
 
 ## limits
 
-downloads are listed for the current session only. file inputs and uploads are not handled by the shell. no media, extensions, IME composition or sandbox yet; those are engine-level or later work. after a connection drop or engine restart, tabs are restored by URL and order with the active tab and zoom, not by page state: scroll, form input, page JavaScript state and back/forward history inside each tab are lost. only the direct owned tunnel or engine process is stopped on exit. reopening a closed tab with ctrl+shift+t only reopens its url. the context menu is the shell's own: right-click is not forwarded to page scripts (sites with custom context menus do not see it), and there are no cut/copy/paste entries in the menu itself (use the keyboard shortcuts). the focus outline is a default layered stylesheet plus an inline fallback when the computed style has no outline or box-shadow, so author outline resets and open shadow roots are covered, while closed shadow roots cannot be reached and a transparent outline or box-shadow counts as an existing indicator and is left alone. copied-text highlights use the selection rectangles; wrapped multi-line textarea selections fall back to the textarea content box.
+file inputs and uploads are not handled by the shell. no media, extensions, IME composition or sandbox yet; those are engine-level or later work. after a connection drop or engine restart, tabs are restored by URL and order with the active tab and zoom, not by page state: scroll, form input, page JavaScript state and back/forward history inside each tab are lost. only the direct owned tunnel or engine process is stopped on exit. reopening a closed tab with ctrl+shift+t only reopens its url. the context menu is the shell's own: right-click is not forwarded to page scripts (sites with custom context menus do not see it), and there are no cut/copy/paste entries in the menu itself (use the keyboard shortcuts). the focus outline is a default layered stylesheet plus an inline fallback when the computed style has no outline or box-shadow, so author outline resets and open shadow roots are covered, while closed shadow roots cannot be reached and a transparent outline or box-shadow counts as an existing indicator and is left alone. copied-text highlights use the selection rectangles; wrapped multi-line textarea selections fall back to the textarea content box.
 
 engine behaviors the shell works around or reports: a failed navigation returns `errorText` and leaves the previous page in place (the shell shows its own error page), new page targets are first announced with an empty url before `targetInfoChanged` fills it in, a title set during initial page load can lag until the next title change, stopping a load leaves the partial document in place, and a leave-page prompt was not observed for `beforeunload` in the matrix.
