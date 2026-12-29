@@ -1,5 +1,7 @@
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::process::Child;
 use std::sync::mpsc::{Sender as EventSender, SyncSender, TrySendError};
 use std::thread;
@@ -236,6 +238,14 @@ pub enum Event {
         default_prompt: String,
     },
     DialogClosed,
+    FileDialogResult {
+        tab: TabId,
+        backend_node_id: u64,
+        path: Option<String>,
+    },
+    PdfSaved {
+        path: String,
+    },
     Error(String),
 }
 
@@ -269,6 +279,14 @@ pub enum Cmd {
     HandleDialog {
         accept: bool,
         prompt_text: Option<String>,
+    },
+    SetFileInputFiles {
+        tab: TabId,
+        backend_node_id: u64,
+        paths: Vec<String>,
+    },
+    PrintPdf {
+        tab: TabId,
     },
     Resize {
         width: u32,
@@ -361,6 +379,9 @@ enum Pending {
         tab: TabId,
         url: String,
     },
+    PrintPdf {
+        stem: String,
+    },
 }
 
 struct Conn {
@@ -381,6 +402,9 @@ struct Conn {
     restore: Option<Restore>,
     hidden: HashSet<TabId>,
     dialog_session: Option<String>,
+    download_dir: String,
+    download_dir_shell: Option<PathBuf>,
+    unix_paths: bool,
 }
 
 fn snapshot_tabs(
@@ -877,6 +901,9 @@ pub async fn run(
             restore: saved.clone().map(Restore::new),
             hidden: HashSet::new(),
             dialog_session: None,
+            download_dir: cfg.download_dir.clone(),
+            download_dir_shell: engine_path_to_shell(&cfg.download_dir),
+            unix_paths: engine_uses_unix_paths(&cfg),
         };
         let reconnect = connected_once;
         conn.request(
@@ -1107,6 +1134,51 @@ impl Conn {
                     );
                 }
             }
+            Cmd::SetFileInputFiles {
+                tab,
+                backend_node_id,
+                paths,
+            } => {
+                match self.tabs.get(&tab).and_then(|t| t.session.clone()) {
+                    Some(sid) => {
+                        let files: Vec<String> = paths
+                            .iter()
+                            .map(|p| shell_path_to_engine(p, self.unix_paths))
+                            .collect();
+                        self.request(
+                            "DOM.setFileInputFiles",
+                            json!({ "files": files, "backendNodeId": backend_node_id }),
+                            Some(&sid),
+                            Pending::None,
+                        );
+                    }
+                    None if !paths.is_empty() => {
+                        let _ = self.events.send(Event::Error(
+                            "file upload failed: tab is not ready".to_string(),
+                        ));
+                    }
+                    None => {}
+                }
+            }
+            Cmd::PrintPdf { tab } => {
+                let Some(sid) = self.tabs.get(&tab).and_then(|t| t.session.clone()) else {
+                    let _ = self.events.send(Event::Error(
+                        "print to pdf failed: tab is not ready".to_string(),
+                    ));
+                    return;
+                };
+                let stem = self
+                    .tabs
+                    .get(&tab)
+                    .map(|t| pdf_stem(&t.title, &t.url))
+                    .unwrap_or_else(|| "page".to_string());
+                self.request(
+                    "Page.printToPDF",
+                    json!({ "printBackground": true }),
+                    Some(&sid),
+                    Pending::PrintPdf { stem },
+                );
+            }
             Cmd::Resize {
                 width,
                 height,
@@ -1307,6 +1379,42 @@ impl Conn {
                 self.dialog_session = None;
                 let _ = self.events.send(Event::DialogClosed);
             }
+            "Page.fileChooserOpened" => {
+                let Some(tab) = sid.and_then(|s| self.by_session.get(s)).cloned() else {
+                    return;
+                };
+                let Some(backend_node_id) = params["backendNodeId"].as_u64() else {
+                    return;
+                };
+                let events = self.events.clone();
+                let thread_tab = tab.clone();
+                let spawned = thread::Builder::new()
+                    .name("bloodline-file-dialog".to_string())
+                    .spawn(move || {
+                        let path = match dialog::open_file() {
+                            Ok(path) => path.map(|p| p.to_string_lossy().into_owned()),
+                            Err(e) => {
+                                let _ = events.send(Event::Error(format!("file dialog: {e}")));
+                                None
+                            }
+                        };
+                        let _ = events.send(Event::FileDialogResult {
+                            tab: thread_tab,
+                            backend_node_id,
+                            path,
+                        });
+                    });
+                if let Err(e) = spawned {
+                    let _ = self
+                        .events
+                        .send(Event::Error(format!("file dialog thread: {e}")));
+                    let _ = self.events.send(Event::FileDialogResult {
+                        tab,
+                        backend_node_id,
+                        path: None,
+                    });
+                }
+            }
             "Browser.downloadWillBegin" => {
                 let _ = self.events.send(Event::DownloadStarted {
                     guid: params["guid"].as_str().unwrap_or("").to_string(),
@@ -1377,6 +1485,11 @@ impl Conn {
                         error: msg.to_string(),
                     });
                 }
+                Some(Pending::PrintPdf { .. }) => {
+                    let _ = self
+                        .events
+                        .send(Event::Error(format!("print to pdf failed: {msg}")));
+                }
                 _ => {
                     let _ = self
                         .events
@@ -1416,6 +1529,7 @@ impl Conn {
                     });
                 }
             }
+            Some(Pending::PrintPdf { stem }) => self.on_print_pdf(&stem, &result),
             _ => {
                 if method == "Browser.getVersion" {
                     let rev = result["revision"].as_str().unwrap_or("unknown");
@@ -1834,6 +1948,12 @@ impl Conn {
         self.by_session.insert(sid.clone(), tab.clone());
         self.request("Page.enable", json!({}), Some(&sid), Pending::None);
         self.request(
+            "Page.setInterceptFileChooserDialog",
+            json!({ "enabled": true }),
+            Some(&sid),
+            Pending::None,
+        );
+        self.request(
             "Page.addScriptToEvaluateOnNewDocument",
             json!({ "source": FOCUS_RING_SCRIPT }),
             Some(&sid),
@@ -1872,6 +1992,43 @@ impl Conn {
             self.start_cast(&tab, &sid);
         }
         self.request_history(&tab, 0);
+    }
+
+    fn on_print_pdf(&mut self, stem: &str, result: &Value) {
+        let Some(data) = result["data"].as_str() else {
+            let _ = self.events.send(Event::Error(
+                "print to pdf failed: engine returned no data".to_string(),
+            ));
+            return;
+        };
+        let bytes = match decode_pdf_base64(data) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                let _ = self
+                    .events
+                    .send(Event::Error(format!("print to pdf failed: {e}")));
+                return;
+            }
+        };
+        let Some(dir) = self.download_dir_shell.clone() else {
+            let _ = self.events.send(Event::Error(format!(
+                "print to pdf failed: download dir {} is not a path this machine can write",
+                self.download_dir
+            )));
+            return;
+        };
+        match write_pdf_file(&dir, stem, &bytes) {
+            Ok(path) => {
+                let _ = self.events.send(Event::PdfSaved {
+                    path: path.to_string_lossy().into_owned(),
+                });
+            }
+            Err(e) => {
+                let _ = self
+                    .events
+                    .send(Event::Error(format!("print to pdf failed: {e}")));
+            }
+        }
     }
 
     fn on_history(&mut self, tab: &str, go: i32, result: &Value) {
@@ -1973,6 +2130,281 @@ impl Conn {
     }
 }
 
+fn engine_uses_unix_paths(cfg: &LaunchConfig) -> bool {
+    cfg.download_dir.starts_with('/')
+        || cfg
+            .engine
+            .as_ref()
+            .is_some_and(|cmd| cmd.iter().any(|arg| arg.to_ascii_lowercase().contains("wsl")))
+}
+
+fn windows_drive_to_wsl(path: &str) -> Option<String> {
+    let bytes = path.as_bytes();
+    if bytes.len() < 3
+        || !bytes[0].is_ascii_alphabetic()
+        || bytes[1] != b':'
+        || (bytes[2] != b'\\' && bytes[2] != b'/')
+    {
+        return None;
+    }
+    let drive = (bytes[0] as char).to_ascii_lowercase();
+    let rest = path[3..].replace('\\', "/");
+    if rest.is_empty() {
+        Some(format!("/mnt/{drive}"))
+    } else {
+        Some(format!("/mnt/{drive}/{rest}"))
+    }
+}
+
+fn shell_path_to_engine(path: &str, unix: bool) -> String {
+    if unix {
+        if let Some(path) = windows_drive_to_wsl(path) {
+            return path;
+        }
+    }
+    path.to_string()
+}
+
+fn wsl_path_to_windows(path: &str) -> Option<PathBuf> {
+    let rest = path.strip_prefix("/mnt/")?;
+    let mut chars = rest.chars();
+    let drive = chars.next()?;
+    if !drive.is_ascii_alphabetic() {
+        return None;
+    }
+    let tail = match chars.next() {
+        None => String::new(),
+        Some('/') => chars.collect::<String>(),
+        Some(_) => return None,
+    };
+    let drive = drive.to_ascii_uppercase();
+    if tail.is_empty() {
+        Some(PathBuf::from(format!("{drive}:\\")))
+    } else {
+        Some(PathBuf::from(format!("{drive}:\\{}", tail.replace('/', "\\"))))
+    }
+}
+
+fn engine_path_to_shell(path: &str) -> Option<PathBuf> {
+    if let Some(path) = wsl_path_to_windows(path) {
+        return Some(path);
+    }
+    if path.is_empty() || path.starts_with('/') {
+        return None;
+    }
+    Some(PathBuf::from(path))
+}
+
+fn decode_pdf_base64(data: &str) -> Result<Vec<u8>, String> {
+    base64::engine::general_purpose::STANDARD
+        .decode(data)
+        .map_err(|e| format!("invalid pdf data: {e}"))
+}
+
+fn is_windows_reserved(stem: &str) -> bool {
+    if matches!(stem, "con" | "prn" | "aux" | "nul") {
+        return true;
+    }
+    let Some(rest) = stem
+        .strip_prefix("com")
+        .or_else(|| stem.strip_prefix("lpt"))
+    else {
+        return false;
+    };
+    rest.len() == 1 && matches!(rest.as_bytes()[0], b'1'..=b'9')
+}
+
+fn sanitize_stem(raw: &str) -> String {
+    let mut out = String::new();
+    let mut pending_dash = false;
+    for c in raw.chars() {
+        if c.is_alphanumeric() {
+            if pending_dash && !out.is_empty() {
+                out.push('-');
+            }
+            pending_dash = false;
+            out.extend(c.to_lowercase().filter(|ch| ch.is_alphanumeric()));
+        } else {
+            pending_dash = true;
+        }
+    }
+    let mut stem: String = out.chars().take(80).collect();
+    while stem.ends_with('-') {
+        stem.pop();
+    }
+    if stem.is_empty() {
+        return String::new();
+    }
+    if is_windows_reserved(&stem) {
+        return format!("page-{stem}");
+    }
+    stem
+}
+
+fn pdf_stem(title: &str, url: &str) -> String {
+    let stem = sanitize_stem(title);
+    if !stem.is_empty() {
+        return stem;
+    }
+    let stem = sanitize_stem(url);
+    if !stem.is_empty() {
+        return stem;
+    }
+    "page".to_string()
+}
+
+fn pdf_file_name(stem: &str, n: u32) -> String {
+    if n <= 1 {
+        format!("{stem}.pdf")
+    } else {
+        format!("{stem}-{n}.pdf")
+    }
+}
+
+fn write_pdf_file(dir: &Path, stem: &str, bytes: &[u8]) -> Result<PathBuf, String> {
+    fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    for n in 1..=9999u32 {
+        let path = dir.join(pdf_file_name(stem, n));
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(mut file) => {
+                if let Err(e) = file.write_all(bytes) {
+                    let _ = fs::remove_file(&path);
+                    return Err(format!("cannot write {}: {e}", path.display()));
+                }
+                return Ok(path);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("cannot create {}: {e}", path.display())),
+        }
+    }
+    Err(format!("too many pdf files named {stem}"))
+}
+
+#[cfg(windows)]
+mod dialog {
+    use std::ffi::{c_void, OsString};
+    use std::os::windows::ffi::OsStringExt;
+    use std::path::PathBuf;
+    use std::ptr;
+
+    #[repr(C)]
+    #[allow(dead_code)]
+    struct OpenFileNameW {
+        struct_size: u32,
+        hwnd_owner: *mut c_void,
+        h_instance: *mut c_void,
+        filter: *const u16,
+        custom_filter: *mut u16,
+        max_cust_filter: u32,
+        filter_index: u32,
+        file: *mut u16,
+        max_file: u32,
+        file_title: *mut u16,
+        max_file_title: u32,
+        initial_dir: *const u16,
+        title: *const u16,
+        flags: u32,
+        file_offset: u16,
+        file_extension: u16,
+        def_ext: *const u16,
+        cust_data: isize,
+        hook: *mut c_void,
+        template_name: *const u16,
+        reserved: *mut c_void,
+        reserved2: u32,
+        flags_ex: u32,
+    }
+
+    #[link(name = "comdlg32")]
+    unsafe extern "system" {
+        fn GetOpenFileNameW(ofn: *mut OpenFileNameW) -> i32;
+        fn CommDlgExtendedError() -> u32;
+    }
+
+    #[link(name = "ole32")]
+    unsafe extern "system" {
+        fn CoInitializeEx(reserved: *mut c_void, co_init: u32) -> i32;
+        fn CoUninitialize();
+    }
+
+    const OFN_HIDEREADONLY: u32 = 0x0000_0004;
+    const OFN_NOCHANGEDIR: u32 = 0x0000_0008;
+    const OFN_PATHMUSTEXIST: u32 = 0x0000_0800;
+    const OFN_FILEMUSTEXIST: u32 = 0x0000_1000;
+    const OFN_EXPLORER: u32 = 0x0008_0000;
+    const COINIT_APARTMENTTHREADED: u32 = 0x2;
+    const COINIT_DISABLE_OLE1DDE: u32 = 0x4;
+
+    pub fn open_file() -> Result<Option<PathBuf>, String> {
+        let filter: Vec<u16> = "all files\0*.*\0\0".encode_utf16().collect();
+        let title: Vec<u16> = "select file to upload\0".encode_utf16().collect();
+        let mut buf = vec![0u16; 32768];
+        let mut ofn = OpenFileNameW {
+            struct_size: size_of::<OpenFileNameW>() as u32,
+            hwnd_owner: ptr::null_mut(),
+            h_instance: ptr::null_mut(),
+            filter: filter.as_ptr(),
+            custom_filter: ptr::null_mut(),
+            max_cust_filter: 0,
+            filter_index: 1,
+            file: buf.as_mut_ptr(),
+            max_file: buf.len() as u32,
+            file_title: ptr::null_mut(),
+            max_file_title: 0,
+            initial_dir: ptr::null(),
+            title: title.as_ptr(),
+            flags: OFN_EXPLORER
+                | OFN_FILEMUSTEXIST
+                | OFN_PATHMUSTEXIST
+                | OFN_NOCHANGEDIR
+                | OFN_HIDEREADONLY,
+            file_offset: 0,
+            file_extension: 0,
+            def_ext: ptr::null(),
+            cust_data: 0,
+            hook: ptr::null_mut(),
+            template_name: ptr::null(),
+            reserved: ptr::null_mut(),
+            reserved2: 0,
+            flags_ex: 0,
+        };
+        let hr = unsafe {
+            CoInitializeEx(
+                ptr::null_mut(),
+                COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE,
+            )
+        };
+        let ok = unsafe { GetOpenFileNameW(&mut ofn) };
+        let ext_err = if ok == 0 {
+            unsafe { CommDlgExtendedError() }
+        } else {
+            0
+        };
+        if hr >= 0 {
+            unsafe { CoUninitialize() };
+        }
+        if ok != 0 {
+            let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            let path = OsString::from_wide(&buf[..len]);
+            return Ok(Some(PathBuf::from(path)));
+        }
+        if ext_err == 0 {
+            Ok(None)
+        } else {
+            Err(format!("open file dialog failed (0x{ext_err:x})"))
+        }
+    }
+}
+
+#[cfg(not(windows))]
+mod dialog {
+    use std::path::PathBuf;
+
+    pub fn open_file() -> Result<Option<PathBuf>, String> {
+        Err("native file dialog is only available on windows".to_string())
+    }
+}
+
 fn set_metrics(conn: &mut Conn, sid: &str, width: u32, height: u32, scale: f32) {
     conn.request(
         "Emulation.setDeviceMetricsOverride",
@@ -2052,6 +2484,9 @@ mod tests {
             restore: None,
             hidden: HashSet::new(),
             dialog_session: None,
+            download_dir: "downloads".to_string(),
+            download_dir_shell: Some(PathBuf::from("downloads")),
+            unix_paths: false,
         };
         (conn, out_rx, ev_rx)
     }
@@ -3166,5 +3601,174 @@ mod tests {
             "{sent:?}"
         );
         assert!(!conn.tabs["t1"].nav_failed);
+    }
+
+    fn pdf_temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "bloodline-pdf-test-{name}-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn pdf_stem_prefers_title_and_falls_back_to_url() {
+        assert_eq!(pdf_stem("Example Domain", "https://example.com/"), "example-domain");
+        assert_eq!(pdf_stem("  ???  ", "https://example.com/a b?q=1"), "https-example-com-a-b-q-1");
+        assert_eq!(pdf_stem("", ""), "page");
+        assert_eq!(pdf_stem("CON", ""), "page-con");
+        assert_eq!(pdf_stem("COM1", ""), "page-com1");
+        assert_eq!(pdf_stem("a/b:c*d?e", ""), "a-b-c-d-e");
+        let long = pdf_stem(&"word ".repeat(40), "");
+        assert!(long.chars().count() <= 80);
+        assert!(!long.ends_with('-'));
+        assert_eq!(pdf_file_name("example-domain", 1), "example-domain.pdf");
+        assert_eq!(pdf_file_name("example-domain", 2), "example-domain-2.pdf");
+    }
+
+    #[test]
+    fn pdf_base64_decodes_and_rejects_bad_data() {
+        let encoded = base64::engine::general_purpose::STANDARD.encode(b"%PDF-1.7 test");
+        assert_eq!(decode_pdf_base64(&encoded).unwrap(), b"%PDF-1.7 test");
+        assert!(decode_pdf_base64("not base64!!").is_err());
+    }
+
+    #[test]
+    fn pdf_write_avoids_overwriting_existing_files() {
+        let dir = pdf_temp_dir("collision");
+        let first = write_pdf_file(&dir, "page", b"one").unwrap();
+        let second = write_pdf_file(&dir, "page", b"two").unwrap();
+        let third = write_pdf_file(&dir, "page", b"three").unwrap();
+        assert_eq!(first, dir.join("page.pdf"));
+        assert_eq!(second, dir.join("page-2.pdf"));
+        assert_eq!(third, dir.join("page-3.pdf"));
+        assert_eq!(fs::read(&first).unwrap(), b"one");
+        assert_eq!(fs::read(&second).unwrap(), b"two");
+        assert_eq!(fs::read(&third).unwrap(), b"three");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn path_translation_maps_drive_paths_for_wsl_and_back() {
+        assert_eq!(
+            windows_drive_to_wsl(r"C:\Users\me\My File.txt").as_deref(),
+            Some("/mnt/c/Users/me/My File.txt")
+        );
+        assert_eq!(windows_drive_to_wsl("E:/dev/foo").as_deref(), Some("/mnt/e/dev/foo"));
+        assert_eq!(windows_drive_to_wsl(r"C:\").as_deref(), Some("/mnt/c"));
+        assert_eq!(windows_drive_to_wsl(r"\\server\share\x"), None);
+        assert_eq!(
+            shell_path_to_engine(r"C:\Users\me\a.txt", true),
+            "/mnt/c/Users/me/a.txt"
+        );
+        assert_eq!(
+            shell_path_to_engine(r"C:\Users\me\a.txt", false),
+            r"C:\Users\me\a.txt"
+        );
+        assert_eq!(
+            engine_path_to_shell("/mnt/c/Users/me/x.pdf"),
+            Some(PathBuf::from(r"C:\Users\me\x.pdf"))
+        );
+        assert_eq!(engine_path_to_shell("/mnt/d"), Some(PathBuf::from(r"D:\")));
+        assert_eq!(engine_path_to_shell("/home/me/x.pdf"), None);
+        assert_eq!(engine_path_to_shell(r"C:\Downloads"), Some(PathBuf::from(r"C:\Downloads")));
+        let mut wsl_dir = launch_cfg(None, false, false, 9333);
+        wsl_dir.download_dir = "/mnt/c/Users/me/Downloads".to_string();
+        assert!(engine_uses_unix_paths(&wsl_dir), "download dir starts with /");
+        let mut wsl_cmd = launch_cfg(None, false, false, 9333);
+        wsl_cmd.engine = Some(vec!["wsl.exe".to_string(), "--exec".to_string()]);
+        assert!(engine_uses_unix_paths(&wsl_cmd), "engine runs through wsl");
+        let mut windows = launch_cfg(None, false, false, 9333);
+        windows.download_dir = r"C:\Users\me\Downloads".to_string();
+        assert!(!engine_uses_unix_paths(&windows));
+    }
+
+    #[test]
+    fn attach_enables_file_chooser_interception() {
+        let (mut conn, mut out_rx, _ev_rx) = test_conn();
+        conn.tabs.insert(
+            "t1".to_string(),
+            tab_with_session("", "s1"),
+        );
+        conn.on_attached("t1".to_string(), &json!({ "sessionId": "s1" }));
+        let sent = sent_json(&mut out_rx);
+        let intercept = find_sent(&sent, "Page.setInterceptFileChooserDialog");
+        assert_eq!(intercept.len(), 1);
+        assert_eq!(intercept[0]["params"]["enabled"], true);
+        assert_eq!(intercept[0]["sessionId"], "s1");
+    }
+
+    #[test]
+    fn set_file_input_files_translates_path_for_wsl_engine() {
+        let (mut conn, mut out_rx, _ev_rx) = test_conn();
+        conn.tabs.insert("t1".to_string(), tab_with_session("", "s1"));
+        conn.unix_paths = true;
+        conn.on_cmd(Cmd::SetFileInputFiles {
+            tab: "t1".to_string(),
+            backend_node_id: 6,
+            paths: vec![r"C:\Users\me\upload.txt".to_string()],
+        });
+        let sent = sent_json(&mut out_rx);
+        let call = find_sent(&sent, "DOM.setFileInputFiles");
+        assert_eq!(call.len(), 1);
+        assert_eq!(call[0]["params"]["backendNodeId"], 6);
+        assert_eq!(call[0]["params"]["files"], json!(["/mnt/c/Users/me/upload.txt"]));
+        assert_eq!(call[0]["sessionId"], "s1");
+
+        conn.on_cmd(Cmd::SetFileInputFiles {
+            tab: "t1".to_string(),
+            backend_node_id: 6,
+            paths: Vec::new(),
+        });
+        let sent = sent_json(&mut out_rx);
+        let cancel = find_sent(&sent, "DOM.setFileInputFiles");
+        assert_eq!(cancel.len(), 1);
+        assert_eq!(cancel[0]["params"]["files"], json!([]));
+    }
+
+    #[test]
+    fn print_pdf_writes_file_and_reports_saved_path() {
+        let dir = pdf_temp_dir("saved");
+        let (mut conn, mut out_rx, ev_rx) = test_conn();
+        conn.download_dir_shell = Some(dir.clone());
+        let mut tab = tab_with_session("https://example.com/", "s1");
+        tab.title = "Example Domain".to_string();
+        conn.tabs.insert("t1".to_string(), tab);
+        conn.on_cmd(Cmd::PrintPdf {
+            tab: "t1".to_string(),
+        });
+        let sent = sent_json(&mut out_rx);
+        let call = find_sent(&sent, "Page.printToPDF");
+        assert_eq!(call.len(), 1);
+        let id = call[0]["id"].as_u64().unwrap();
+        assert_eq!(call[0]["sessionId"], "s1");
+        let bytes = b"%PDF-1.7 test";
+        let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+        conn.on_response(id, &json!({ "result": { "data": encoded } }), &mut None);
+        let expected = dir.join("example-domain.pdf");
+        assert_eq!(fs::read(&expected).unwrap(), bytes);
+        match ev_rx.try_recv() {
+            Ok(Event::PdfSaved { path }) => assert_eq!(PathBuf::from(path), expected),
+            other => panic!("expected PdfSaved, got {other:?}"),
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn print_pdf_error_reports_failure() {
+        let (mut conn, mut out_rx, ev_rx) = test_conn();
+        conn.tabs.insert("t1".to_string(), tab_with_session("https://example.com/", "s1"));
+        conn.on_cmd(Cmd::PrintPdf {
+            tab: "t1".to_string(),
+        });
+        let sent = sent_json(&mut out_rx);
+        let id = find_sent(&sent, "Page.printToPDF")[0]["id"].as_u64().unwrap();
+        conn.on_response(id, &json!({ "error": { "message": "not supported" } }), &mut None);
+        match ev_rx.try_recv() {
+            Ok(Event::Error(msg)) => assert!(msg.contains("not supported"), "{msg}"),
+            other => panic!("expected Error, got {other:?}"),
+        }
     }
 }

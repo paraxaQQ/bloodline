@@ -903,6 +903,7 @@ impl App {
             ctrl_minus,
             ctrl_zero,
             ctrl_d,
+            ctrl_p,
         ) = ctx.input_mut(|i| {
             (
                 i.consume_key(Modifiers::CTRL, Key::L),
@@ -922,6 +923,7 @@ impl App {
                 i.consume_key(Modifiers::CTRL, Key::Minus),
                 i.consume_key(Modifiers::CTRL, Key::Num0),
                 i.consume_key(Modifiers::CTRL, Key::D),
+                i.consume_key(Modifiers::CTRL, Key::P),
             )
         });
         if ctrl_l {
@@ -981,6 +983,21 @@ impl App {
         if ctrl_d {
             self.toggle_bookmark_active();
         }
+        if online && ctrl_p {
+            self.print_active_pdf(ctx);
+        }
+    }
+
+    fn print_active_pdf(&mut self, ctx: &egui::Context) {
+        if !self.connected {
+            return;
+        }
+        let Some(tab) = self.active.clone() else {
+            return;
+        };
+        self.notice = Some(("saving pdf".to_string(), Instant::now()));
+        ctx.request_repaint_after(NOTICE_DURATION);
+        self.send(Cmd::PrintPdf { tab });
     }
 
     fn drain_events(&mut self, ctx: &egui::Context) {
@@ -1365,6 +1382,17 @@ impl App {
                     self.dialog = None;
                     self.pending_dialog_tabs.clear();
                 }
+                CdpEvent::FileDialogResult {
+                    tab,
+                    backend_node_id,
+                    path,
+                } => {
+                    self.send(file_dialog_command(tab, backend_node_id, path));
+                }
+                CdpEvent::PdfSaved { path } => {
+                    self.notice = Some((format!("pdf saved: {path}"), Instant::now()));
+                    ctx.request_repaint_after(NOTICE_DURATION);
+                }
                 CdpEvent::Error(msg) => {
                     self.last_error = Some(msg);
                 }
@@ -1730,6 +1758,7 @@ impl eframe::App for App {
         let active_url = self.active_tab().map(|t| t.url.clone());
         let active_loading = self.active_tab().is_some_and(|t| t.loading);
         let can_bookmark = active_url.as_deref().is_some_and(is_http_url);
+        let can_pdf = active_id.is_some() && self.connected;
         let is_bookmarked = active_url
             .as_deref()
             .is_some_and(|u| self.store.is_bookmarked(u));
@@ -1743,6 +1772,7 @@ impl eframe::App for App {
         let mut want_stop = false;
         let mut want_toggle_panel = false;
         let mut want_toggle_bookmark = false;
+        let mut want_print_pdf = false;
         let mut navigate_input: Option<String> = None;
         let show_side_panel = self.show_side_panel;
 
@@ -1802,6 +1832,13 @@ impl eframe::App for App {
                     .clicked()
                 {
                     want_toggle_bookmark = true;
+                }
+                if ui
+                    .add_enabled(can_pdf, egui::Button::new("pdf"))
+                    .on_hover_text("ctrl+p")
+                    .clicked()
+                {
+                    want_print_pdf = true;
                 }
                 if let Some((label, color)) = active_url.as_deref().and_then(security_label) {
                     ui.add(
@@ -2358,6 +2395,9 @@ impl eframe::App for App {
         if want_toggle_bookmark {
             self.toggle_bookmark_active();
         }
+        if want_print_pdf {
+            self.print_active_pdf(ctx);
+        }
         if let Some(id) = want_activate {
             if self.active.as_deref() != Some(id.as_str()) {
                 self.activate_tab(ctx, &id, true);
@@ -2486,6 +2526,14 @@ impl Drop for App {
 
 fn is_http_url(url: &str) -> bool {
     url.starts_with("http://") || url.starts_with("https://")
+}
+
+fn file_dialog_command(tab: TabId, backend_node_id: u64, path: Option<String>) -> Cmd {
+    Cmd::SetFileInputFiles {
+        tab,
+        backend_node_id,
+        paths: path.into_iter().collect(),
+    }
 }
 
 fn security_label(url: &str) -> Option<(&'static str, Color32)> {
@@ -3482,5 +3530,27 @@ mod tests {
         assert_eq!(security_label("http://127.0.0.1:8765/").map(|x| x.0), Some("not secure"));
         assert_eq!(security_label("about:blank"), None);
         assert_eq!(security_label(""), None);
+    }
+
+    #[test]
+    fn file_dialog_result_maps_to_set_file_input_command() {
+        use super::file_dialog_command;
+        use crate::cdp::Cmd;
+        match file_dialog_command("t1".to_string(), 42, Some(r"C:\tmp\a b.txt".to_string())) {
+            Cmd::SetFileInputFiles {
+                tab,
+                backend_node_id,
+                paths,
+            } => {
+                assert_eq!(tab, "t1");
+                assert_eq!(backend_node_id, 42);
+                assert_eq!(paths, vec![r"C:\tmp\a b.txt".to_string()]);
+            }
+            other => panic!("unexpected command {other:?}"),
+        }
+        match file_dialog_command("t1".to_string(), 42, None) {
+            Cmd::SetFileInputFiles { paths, .. } => assert!(paths.is_empty()),
+            other => panic!("unexpected command {other:?}"),
+        }
     }
 }
