@@ -1202,9 +1202,10 @@ impl Conn {
             Cmd::Eval { tab, tag, script } => {
                 match self.tabs.get(&tab).and_then(|t| t.session.clone()) {
                     Some(sid) => {
+                        // favicon probing resolves an async promise; synchronous evals are unaffected
                         self.request(
                             "Runtime.evaluate",
-                            json!({ "expression": script, "returnByValue": true }),
+                            json!({ "expression": script, "returnByValue": true, "awaitPromise": true }),
                             Some(&sid),
                             Pending::Eval { tag },
                         );
