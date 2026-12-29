@@ -12,10 +12,11 @@ a lightweight desktop browser shell in rust around [blood-browser](https://blood
 - loading state in the status bar and reload button turning into stop; a failed navigation shows an error page with the url and the engine error code instead of leaving the old page up, and reload retries it
 - page `alert`, `confirm` and `prompt` dialogs open a modal in the shell and return the answer to the page; leave-page prompts use the same modal if the engine sends one. Tab / Shift+Tab cycle the dialog controls with a visible ring, the default button or prompt field is focused immediately, the closing key or click does not fall through to the page, and focus returns to the page afterwards
 - omnibox: full urls pass through, bare hosts default to https, and localhost, ip literals and bare host:port names default to http; everything else searches
-- history log in `history.json` (data dir) with a side panel (history button or ctrl+h), click an entry to open it; the side panel also has clear buttons for cookies and site data, history, downloads and bookmarks, each updating its list and file immediately
+- history log in `history.json` (data dir) with a side panel (menu or ctrl+h), click an entry to open it; the side panel also has clear buttons for cookies and site data, history, downloads and bookmarks, each updating its list and file immediately
 - downloads through `Browser.setDownloadBehavior`, listed in the side panel and status bar, finished entries kept in `downloads.json`
 - file inputs open a native windows file picker through `Page.setInterceptFileChooserDialog` and return the chosen file with `DOM.setFileInputFiles`; cancelling clears the selection, and chosen windows drive paths are translated to `/mnt/<drive>/...` for a wsl engine
-- ctrl+p or the `pdf` toolbar button exports the active page with `Page.printToPDF` into the download dir; the file name comes from the page title or url with `-2`, `-3` suffixes on collisions, and the status bar shows the saved path
+- ctrl+p or the menu exports the active page with `Page.printToPDF` into the download dir; the file name comes from the page title or url with `-2`, `-3` suffixes on collisions, and the status bar shows the saved path
+- dark chrome with rounded tabs, icon toolbar buttons for back, forward, reload / stop and bookmark, and a three-bar menu holding new tab, history and bookmarks, find in page and save as PDF
 - the omnibox shows `secure` for https pages and `not secure` for http pages
 - status bar shows connection and loading state on the left and cpu plus working-set memory of the shell process on the right
 - bookmarks in `bookmarks.json` with a toolbar toggle (ctrl+d) and the side panel, click an entry to open it

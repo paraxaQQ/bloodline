@@ -4,8 +4,8 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use eframe::egui::{
-    self, Color32, ColorImage, Event, Key, Modifiers, PointerButton, Pos2, Rect, TextureHandle,
-    TextureOptions, ViewportCommand, pos2,
+    self, Color32, ColorImage, CornerRadius, CursorIcon, Event, Key, Margin, Modifiers,
+    PointerButton, Pos2, Rect, Stroke, TextureHandle, TextureOptions, ViewportCommand, pos2,
 };
 use serde_json::{Value, json};
 use tokio::sync::mpsc::UnboundedSender;
@@ -20,13 +20,26 @@ const NOTICE_DURATION: Duration = Duration::from_secs(2);
 const COPY_OVERLAY_DURATION: Duration = Duration::from_millis(1100);
 const TAB_LABEL_CHARS: usize = 22;
 const FAVICON_SIZE: usize = 16;
-const FAVICON_PX: f32 = 16.0;
 const FAVICON_CACHE_MAX: usize = 64;
 const FAVICON_SETTLE: Duration = Duration::from_millis(350);
 const FAVICON_MAX_WAIT: Duration = Duration::from_millis(1500);
 const FAVICON_RETRY: Duration = Duration::from_millis(800);
 const FAVICON_MAX_TRIES: u8 = 2;
 const MAX_CLEAR_ORIGINS: usize = 200;
+const COLOR_CHROME: Color32 = Color32::from_rgb(0x18, 0x19, 0x1c);
+const COLOR_TAB_STRIP: Color32 = Color32::from_rgb(0x15, 0x16, 0x19);
+const COLOR_TAB_ACTIVE: Color32 = Color32::from_rgb(0x2c, 0x2f, 0x34);
+const COLOR_TAB_HOVER: Color32 = Color32::from_rgb(0x24, 0x27, 0x2b);
+const COLOR_TOOLBAR: Color32 = Color32::from_rgb(0x27, 0x29, 0x2e);
+const COLOR_OMNIBOX: Color32 = Color32::from_rgb(0x17, 0x18, 0x1b);
+const COLOR_MENU: Color32 = Color32::from_rgb(0x24, 0x26, 0x2b);
+const COLOR_BORDER: Color32 = Color32::from_rgb(0x3a, 0x3d, 0x44);
+const COLOR_TEXT: Color32 = Color32::from_rgb(0xe6, 0xe8, 0xeb);
+const COLOR_MUTED: Color32 = Color32::from_rgb(0x9a, 0xa0, 0xa6);
+const COLOR_ICON: Color32 = Color32::from_rgb(0xd5, 0xd9, 0xde);
+const COLOR_ICON_DISABLED: Color32 = Color32::from_rgb(0x5e, 0x63, 0x6b);
+const COLOR_ACCENT: Color32 = Color32::from_rgb(0x7f, 0xb0, 0xff);
+const COLOR_DANGER: Color32 = Color32::from_rgb(0xf2, 0x8b, 0x82);
 const FOCUS_RING_COLOR: Color32 = Color32::from_rgb(0x1a, 0x73, 0xe8);
 // #5b7cf0 at 107/255 alpha, stored premultiplied so it can be a const
 const COPY_OVERLAY_COLOR: Color32 = Color32::from_rgba_premultiplied(38, 52, 101, 107);
@@ -286,6 +299,268 @@ fn draw_focus_ring(painter: &egui::Painter, rect: Rect) {
         egui::Stroke::new(2.0, FOCUS_RING_COLOR),
         egui::StrokeKind::Middle,
     );
+}
+
+fn apply_theme(ctx: &egui::Context) {
+    let mut visuals = egui::Visuals::dark();
+    visuals.override_text_color = Some(COLOR_TEXT);
+    visuals.panel_fill = COLOR_CHROME;
+    visuals.window_fill = COLOR_MENU;
+    visuals.window_stroke = Stroke::new(1.0, COLOR_BORDER);
+    visuals.extreme_bg_color = COLOR_OMNIBOX;
+    visuals.faint_bg_color = Color32::from_rgb(0x22, 0x24, 0x28);
+    visuals.selection.bg_fill = Color32::from_rgb(0x2d, 0x4f, 0x82);
+    visuals.selection.stroke = Stroke::new(1.0, COLOR_TEXT);
+    visuals.widgets.noninteractive.bg_fill = COLOR_CHROME;
+    visuals.widgets.noninteractive.weak_bg_fill = COLOR_CHROME;
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, COLOR_BORDER);
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, COLOR_TEXT);
+    visuals.widgets.noninteractive.corner_radius = CornerRadius::same(6);
+    visuals.widgets.inactive.bg_fill = Color32::from_rgb(0x30, 0x33, 0x39);
+    visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(0x30, 0x33, 0x39);
+    visuals.widgets.inactive.bg_stroke = Stroke::NONE;
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, COLOR_TEXT);
+    visuals.widgets.inactive.corner_radius = CornerRadius::same(6);
+    visuals.widgets.hovered.bg_fill = Color32::from_rgb(0x3b, 0x3f, 0x46);
+    visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(0x3b, 0x3f, 0x46);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, COLOR_BORDER);
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, COLOR_TEXT);
+    visuals.widgets.hovered.corner_radius = CornerRadius::same(6);
+    visuals.widgets.active.bg_fill = Color32::from_rgb(0x46, 0x4a, 0x52);
+    visuals.widgets.active.weak_bg_fill = Color32::from_rgb(0x46, 0x4a, 0x52);
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0, COLOR_BORDER);
+    visuals.widgets.active.fg_stroke = Stroke::new(1.0, COLOR_TEXT);
+    visuals.widgets.active.corner_radius = CornerRadius::same(6);
+    visuals.widgets.open.bg_fill = Color32::from_rgb(0x3b, 0x3f, 0x46);
+    visuals.widgets.open.weak_bg_fill = Color32::from_rgb(0x3b, 0x3f, 0x46);
+    visuals.widgets.open.bg_stroke = Stroke::new(1.0, COLOR_BORDER);
+    visuals.widgets.open.fg_stroke = Stroke::new(1.0, COLOR_TEXT);
+    visuals.widgets.open.corner_radius = CornerRadius::same(6);
+    ctx.set_theme(egui::ThemePreference::Dark);
+    ctx.set_visuals(visuals);
+    ctx.all_styles_mut(|style| {
+        style.spacing.item_spacing = egui::vec2(6.0, 4.0);
+        style.spacing.button_padding = egui::vec2(8.0, 4.0);
+        style.spacing.window_margin = Margin::same(6);
+    });
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Glyph {
+    Back,
+    Forward,
+    Reload,
+    Stop,
+    Bookmark,
+    Menu,
+    Close,
+    Plus,
+}
+
+fn paint_glyph(painter: &egui::Painter, rect: Rect, glyph: Glyph, color: Color32, filled: bool) {
+    let c = rect.center();
+    let r = rect.width().min(rect.height()) * 0.21;
+    let stroke = Stroke::new(1.7, color);
+    match glyph {
+        Glyph::Back => {
+            painter.add(egui::Shape::line(
+                vec![
+                    pos2(c.x + r * 0.55, c.y - r),
+                    pos2(c.x - r * 0.5, c.y),
+                    pos2(c.x + r * 0.55, c.y + r),
+                ],
+                stroke,
+            ));
+        }
+        Glyph::Forward => {
+            painter.add(egui::Shape::line(
+                vec![
+                    pos2(c.x - r * 0.55, c.y - r),
+                    pos2(c.x + r * 0.5, c.y),
+                    pos2(c.x - r * 0.55, c.y + r),
+                ],
+                stroke,
+            ));
+        }
+        Glyph::Reload => {
+            let radius = r * 0.95;
+            let start = -1.15_f32;
+            let end = 4.85_f32;
+            let steps = 22;
+            let mut points = Vec::with_capacity(steps + 1);
+            for i in 0..=steps {
+                let a = start + (end - start) * i as f32 / steps as f32;
+                points.push(pos2(c.x + radius * a.cos(), c.y + radius * a.sin()));
+            }
+            painter.add(egui::Shape::line(points, stroke));
+            let tip = pos2(c.x + radius * end.cos(), c.y + radius * end.sin());
+            let tx = -end.sin();
+            let ty = end.cos();
+            let len = r * 0.95;
+            let wing = r * 0.62;
+            let bx = tip.x - tx * len;
+            let by = tip.y - ty * len;
+            let px = -ty;
+            let py = tx;
+            painter.add(egui::Shape::line(
+                vec![
+                    pos2(bx + px * wing, by + py * wing),
+                    tip,
+                    pos2(bx - px * wing, by - py * wing),
+                ],
+                stroke,
+            ));
+        }
+        Glyph::Stop => {
+            painter.rect_filled(
+                Rect::from_center_size(c, egui::vec2(r * 1.15, r * 1.15)),
+                2.0,
+                color,
+            );
+        }
+        Glyph::Bookmark => {
+            let pts = vec![
+                pos2(c.x - r * 0.72, c.y - r * 0.95),
+                pos2(c.x + r * 0.72, c.y - r * 0.95),
+                pos2(c.x + r * 0.72, c.y + r * 0.95),
+                pos2(c.x, c.y + r * 0.28),
+                pos2(c.x - r * 0.72, c.y + r * 0.95),
+            ];
+            painter.add(egui::Shape::Path(egui::epaint::PathShape {
+                points: pts,
+                closed: true,
+                fill: if filled { color } else { Color32::TRANSPARENT },
+                stroke: stroke.into(),
+            }));
+        }
+        Glyph::Menu => {
+            for dy in [-r * 0.72, 0.0, r * 0.72] {
+                painter.line_segment(
+                    [
+                        pos2(c.x - r * 1.0, c.y + dy),
+                        pos2(c.x + r * 1.0, c.y + dy),
+                    ],
+                    stroke,
+                );
+            }
+        }
+        Glyph::Close => {
+            let d = r * 0.56;
+            painter.line_segment([pos2(c.x - d, c.y - d), pos2(c.x + d, c.y + d)], stroke);
+            painter.line_segment([pos2(c.x - d, c.y + d), pos2(c.x + d, c.y - d)], stroke);
+        }
+        Glyph::Plus => {
+            let d = r * 0.72;
+            painter.line_segment([pos2(c.x - d, c.y), pos2(c.x + d, c.y)], stroke);
+            painter.line_segment([pos2(c.x, c.y - d), pos2(c.x, c.y + d)], stroke);
+        }
+    }
+}
+
+fn icon_button(
+    ui: &mut egui::Ui,
+    glyph: Glyph,
+    enabled: bool,
+    active: bool,
+    tooltip: &str,
+    size: f32,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(
+        egui::vec2(size, size),
+        if enabled {
+            egui::Sense::click()
+        } else {
+            egui::Sense::hover()
+        },
+    );
+    let hovered = enabled && resp.hovered();
+    if active || hovered {
+        let bg = if active {
+            Color32::from_rgb(0x3a, 0x3e, 0x46)
+        } else {
+            COLOR_TAB_HOVER
+        };
+        ui.painter().rect_filled(rect.shrink(2.0), 7.0, bg);
+    }
+    let color = if !enabled {
+        COLOR_ICON_DISABLED
+    } else if active && glyph == Glyph::Bookmark {
+        COLOR_ACCENT
+    } else {
+        COLOR_ICON
+    };
+    paint_glyph(ui.painter(), rect, glyph, color, active);
+    let resp = if enabled {
+        resp.on_hover_cursor(CursorIcon::PointingHand)
+    } else {
+        resp
+    };
+    if tooltip.is_empty() {
+        resp
+    } else {
+        resp.on_hover_text(tooltip)
+    }
+}
+
+fn fit_galley(
+    ui: &egui::Ui,
+    text: &str,
+    font: &egui::FontId,
+    color: Color32,
+    max_w: f32,
+) -> std::sync::Arc<egui::Galley> {
+    let full = ui
+        .painter()
+        .layout_no_wrap(text.to_string(), font.clone(), color);
+    if full.size().x <= max_w || text.is_empty() {
+        return full;
+    }
+    let total = text.chars().count();
+    let mut lo = 0;
+    let mut hi = total;
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2;
+        let candidate: String = text.chars().take(mid).collect::<String>() + "…";
+        let w = ui
+            .painter()
+            .layout_no_wrap(candidate, font.clone(), color)
+            .size()
+            .x;
+        if w <= max_w {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    let text: String = text.chars().take(lo).collect::<String>() + "…";
+    ui.painter().layout_no_wrap(text, font.clone(), color)
+}
+
+fn chrome_menu_item(ui: &mut egui::Ui, label: &str, shortcut: &str, width: f32) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, 28.0), egui::Sense::click());
+    if resp.hovered() {
+        ui.painter()
+            .rect_filled(rect, 6.0, Color32::from_rgb(0x34, 0x37, 0x3d));
+    }
+    let font = egui::FontId::proportional(12.5);
+    ui.painter().text(
+        pos2(rect.left() + 10.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        font.clone(),
+        COLOR_TEXT,
+    );
+    if !shortcut.is_empty() {
+        ui.painter().text(
+            pos2(rect.right() - 10.0, rect.center().y),
+            egui::Align2::RIGHT_CENTER,
+            shortcut,
+            egui::FontId::proportional(11.0),
+            COLOR_MUTED,
+        );
+    }
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    resp.clicked()
 }
 
 fn parse_rects(value: Option<&Value>) -> Vec<[f32; 4]> {
@@ -761,6 +1036,7 @@ pub struct App {
     refocus_page: bool,
     perf: PerfCounter,
     perf_shown: Option<Usage>,
+    menu_open: bool,
 }
 
 impl App {
@@ -771,7 +1047,7 @@ impl App {
         initial_url: Option<String>,
         data_dir: std::path::PathBuf,
     ) -> Self {
-        cc.egui_ctx.set_visuals(egui::Visuals::light());
+        apply_theme(&cc.egui_ctx);
         let store = Store::open(data_dir);
         let downloads: Vec<DownloadItem> = store
             .downloads
@@ -836,6 +1112,7 @@ impl App {
             refocus_page: false,
             perf: PerfCounter::new(),
             perf_shown: None,
+            menu_open: false,
         }
     }
 
@@ -2138,7 +2415,6 @@ impl eframe::App for App {
         let active_url = self.active_tab().map(|t| t.url.clone());
         let active_loading = self.active_tab().is_some_and(|t| t.loading);
         let can_bookmark = active_url.as_deref().is_some_and(is_http_url);
-        let can_pdf = active_id.is_some() && self.connected;
         let is_bookmarked = active_url
             .as_deref()
             .is_some_and(|u| self.store.is_bookmarked(u));
@@ -2153,99 +2429,334 @@ impl eframe::App for App {
         let mut want_toggle_panel = false;
         let mut want_toggle_bookmark = false;
         let mut want_print_pdf = false;
+        let mut want_find = false;
         let mut navigate_input: Option<String> = None;
-        let show_side_panel = self.show_side_panel;
+        let mut menu_anchor: Option<Rect> = None;
 
-        egui::Panel::top("chrome").show(root, |ui| {
-            ui.add_space(2.0);
-            ui.horizontal(|ui| {
-                for item in &tab_items {
-                    let resp = if let Some(tex) = &item.favicon {
-                        let icon = egui::Image::from_texture(tex)
-                            .fit_to_exact_size(egui::vec2(FAVICON_PX, FAVICON_PX));
-                        ui.selectable_label(item.active, (icon, item.label.as_str()))
-                    } else {
-                        ui.selectable_label(item.active, item.label.as_str())
-                    };
-                    if resp.clicked() {
-                        want_activate = Some(item.id.clone());
+        egui::Panel::top("tabs")
+            .frame(
+                egui::Frame::NONE
+                    .fill(COLOR_TAB_STRIP)
+                    .inner_margin(Margin {
+                        left: 6,
+                        right: 6,
+                        top: 5,
+                        bottom: 0,
+                    }),
+            )
+            .show(root, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(3.0, 0.0);
+                    let font = egui::FontId::proportional(12.5);
+                    for item in &tab_items {
+                        let has_icon = item.favicon.is_some();
+                        let text_w = ui
+                            .painter()
+                            .layout_no_wrap(item.label.clone(), font.clone(), COLOR_TEXT)
+                            .size()
+                            .x
+                            .min(170.0);
+                        let tab_w =
+                            (text_w + if has_icon { 22.0 } else { 0.0 } + 46.0).clamp(92.0, 220.0);
+                        let (rect, resp) =
+                            ui.allocate_exact_size(egui::vec2(tab_w, 30.0), egui::Sense::click());
+                        let hovered = resp.hovered();
+                        let bg = if item.active {
+                            COLOR_TAB_ACTIVE
+                        } else if hovered {
+                            COLOR_TAB_HOVER
+                        } else {
+                            Color32::TRANSPARENT
+                        };
+                        let painter = ui.painter();
+                        if bg != Color32::TRANSPARENT {
+                            painter.rect_filled(rect, 8.0, bg);
+                        }
+                        if item.active {
+                            painter.rect_stroke(
+                                rect,
+                                8.0,
+                                Stroke::new(1.0, COLOR_BORDER),
+                                egui::StrokeKind::Inside,
+                            );
+                        }
+                        let mut text_x = rect.left() + 10.0;
+                        if let Some(tex) = &item.favicon {
+                            let icon_rect = Rect::from_center_size(
+                                pos2(rect.left() + 18.0, rect.center().y),
+                                egui::vec2(14.0, 14.0),
+                            );
+                            painter.image(
+                                tex.id(),
+                                icon_rect,
+                                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                                Color32::WHITE,
+                            );
+                            text_x = rect.left() + 29.0;
+                        }
+                        let close_center = pos2(rect.right() - 14.0, rect.center().y);
+                        let close_rect =
+                            Rect::from_center_size(close_center, egui::vec2(20.0, 20.0));
+                        let show_close = item.active || hovered;
+                        let pointer = ui.input(|i| i.pointer.hover_pos());
+                        let close_hover =
+                            show_close && pointer.is_some_and(|p| close_rect.contains(p));
+                        if close_hover {
+                            painter.circle_filled(
+                                close_center,
+                                8.0,
+                                Color32::from_rgb(0x45, 0x49, 0x51),
+                            );
+                        }
+                        let max_text_w = (rect.right() - 28.0 - text_x).max(12.0);
+                        let galley = fit_galley(
+                            ui,
+                            &item.label,
+                            &font,
+                            if item.active { COLOR_TEXT } else { COLOR_MUTED },
+                            max_text_w,
+                        );
+                        painter
+                            .with_clip_rect(Rect::from_min_max(
+                                pos2(text_x, rect.top()),
+                                pos2(rect.right() - 24.0, rect.bottom()),
+                            ))
+                            .galley(
+                                pos2(text_x, rect.center().y - galley.size().y / 2.0),
+                                galley,
+                                COLOR_TEXT,
+                            );
+                        if show_close {
+                            paint_glyph(
+                                painter,
+                                close_rect,
+                                Glyph::Close,
+                                if close_hover { COLOR_TEXT } else { COLOR_MUTED },
+                                false,
+                            );
+                        }
+                        let resp = resp
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .on_hover_text(item.label.clone());
+                        if resp.clicked() {
+                            let clicked_close = show_close
+                                && resp
+                                    .interact_pointer_pos()
+                                    .is_some_and(|p| close_rect.contains(p));
+                            if clicked_close {
+                                want_close = Some(item.id.clone());
+                            } else {
+                                want_activate = Some(item.id.clone());
+                            }
+                        }
                     }
-                    if ui.small_button("x").clicked() {
-                        want_close = Some(item.id.clone());
+                    if icon_button(ui, Glyph::Plus, true, false, "new tab (ctrl+t)", 26.0).clicked()
+                    {
+                        want_new_tab = true;
                     }
-                    ui.add_space(2.0);
-                }
-                if ui.button("+").clicked() {
-                    want_new_tab = true;
-                }
+                });
             });
-            ui.separator();
-            ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(can_back, egui::Button::new("back"))
-                    .clicked()
-                {
-                    want_back = true;
-                }
-                if ui
-                    .add_enabled(can_forward, egui::Button::new("fwd"))
-                    .clicked()
-                {
-                    want_forward = true;
-                }
-                let stop_or_reload = if active_loading { "stop" } else { "reload" };
-                if ui
-                    .add_enabled(
-                        active_id.is_some(),
-                        egui::Button::new(stop_or_reload).selected(active_loading),
+
+        egui::Panel::top("toolbar")
+            .frame(
+                egui::Frame::NONE
+                    .fill(COLOR_TOOLBAR)
+                    .inner_margin(Margin {
+                        left: 8,
+                        right: 8,
+                        top: 6,
+                        bottom: 7,
+                    }),
+            )
+            .show(root, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(4.0, 0.0);
+                    if icon_button(
+                        ui,
+                        Glyph::Back,
+                        can_back && self.connected,
+                        false,
+                        "back (alt+left)",
+                        30.0,
                     )
                     .clicked()
-                {
-                    if active_loading {
-                        want_stop = true;
-                    } else {
-                        want_reload = true;
+                    {
+                        want_back = true;
                     }
-                }
-                if ui.selectable_label(show_side_panel, "history").clicked() {
-                    want_toggle_panel = true;
-                }
-                if ui
-                    .add_enabled_ui(can_bookmark, |ui| {
-                        ui.selectable_label(is_bookmarked, "bookmark")
-                            .on_hover_text("ctrl+d")
-                    })
-                    .inner
+                    if icon_button(
+                        ui,
+                        Glyph::Forward,
+                        can_forward && self.connected,
+                        false,
+                        "forward (alt+right)",
+                        30.0,
+                    )
                     .clicked()
-                {
-                    want_toggle_bookmark = true;
-                }
-                if ui
-                    .add_enabled(can_pdf, egui::Button::new("pdf"))
-                    .on_hover_text("ctrl+p")
+                    {
+                        want_forward = true;
+                    }
+                    let reload_enabled = active_id.is_some() && self.connected;
+                    let reload_glyph = if active_loading {
+                        Glyph::Stop
+                    } else {
+                        Glyph::Reload
+                    };
+                    if icon_button(
+                        ui,
+                        reload_glyph,
+                        reload_enabled,
+                        false,
+                        if active_loading {
+                            "stop"
+                        } else {
+                            "reload (ctrl+r)"
+                        },
+                        30.0,
+                    )
                     .clicked()
-                {
-                    want_print_pdf = true;
-                }
-                if let Some((label, color)) = active_url.as_deref().and_then(security_label) {
-                    ui.add(
-                        egui::Label::new(egui::RichText::new(label).size(11.0).color(color))
-                            .selectable(false),
+                    {
+                        if active_loading {
+                            want_stop = true;
+                        } else {
+                            want_reload = true;
+                        }
+                    }
+                    ui.add_space(2.0);
+                    if icon_button(
+                        ui,
+                        Glyph::Bookmark,
+                        can_bookmark,
+                        is_bookmarked,
+                        "bookmark (ctrl+d)",
+                        30.0,
+                    )
+                    .clicked()
+                    {
+                        want_toggle_bookmark = true;
+                    }
+                    ui.add_space(2.0);
+                    let menu_w = 34.0;
+                    let omni_w = (ui.available_width() - menu_w).max(120.0);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(omni_w, 30.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            egui::Frame::new()
+                                .fill(COLOR_OMNIBOX)
+                                .stroke(Stroke::new(1.0, Color32::from_rgb(0x33, 0x36, 0x3d)))
+                                .corner_radius(16.0)
+                                .inner_margin(Margin {
+                                    left: 12,
+                                    right: 10,
+                                    top: 4,
+                                    bottom: 4,
+                                })
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing = egui::vec2(8.0, 0.0);
+                                        if let Some((label, color)) =
+                                            active_url.as_deref().and_then(security_label)
+                                        {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(label)
+                                                        .size(11.0)
+                                                        .color(color),
+                                                )
+                                                .selectable(false),
+                                            );
+                                        }
+                                        let resp = ui.add(
+                                            egui::TextEdit::singleline(&mut omnibox)
+                                                .id(omnibox_id)
+                                                .frame(egui::Frame::NONE)
+                                                .desired_width(f32::INFINITY)
+                                                .hint_text(
+                                                    egui::RichText::new(
+                                                        "search or enter address",
+                                                    )
+                                                    .color(COLOR_MUTED),
+                                                ),
+                                        );
+                                        if resp.lost_focus()
+                                            && ui.input(|i| i.key_pressed(Key::Enter))
+                                        {
+                                            navigate_input = Some(omnibox.clone());
+                                        }
+                                    });
+                                });
+                        },
                     );
-                }
-                let resp = ui.add(
-                    egui::TextEdit::singleline(&mut omnibox)
-                        .id(omnibox_id)
-                        .desired_width(f32::INFINITY)
-                        .hint_text("search or enter address"),
-                );
-                if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                    navigate_input = Some(omnibox.clone());
-                }
+                    let menu_resp =
+                        icon_button(ui, Glyph::Menu, true, self.menu_open, "menu", 30.0);
+                    if menu_resp.clicked() {
+                        self.menu_open = !self.menu_open;
+                    }
+                    menu_anchor = Some(menu_resp.rect);
+                });
             });
-            ui.add_space(2.0);
-        });
         self.omnibox = omnibox;
+
+        if self.menu_open {
+            let esc = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
+            let width = 218.0;
+            let menu_pos = menu_anchor
+                .map(|r| pos2((r.right() - width - 8.0).max(8.0), r.bottom() + 6.0))
+                .unwrap_or_else(|| pos2(8.0, 80.0));
+            let mut menu_rect = Rect::NOTHING;
+            let mut close_menu = false;
+            egui::Area::new(egui::Id::unique("bloodline-chrome-menu"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(menu_pos)
+                .constrain_to(ctx.content_rect())
+                .show(ctx, |ui| {
+                    let inner = egui::Frame::new()
+                        .fill(COLOR_MENU)
+                        .stroke(Stroke::new(1.0, COLOR_BORDER))
+                        .corner_radius(9.0)
+                        .inner_margin(Margin::same(6))
+                        .show(ui, |ui| {
+                            ui.set_width(width - 12.0);
+                            ui.spacing_mut().item_spacing = egui::vec2(0.0, 1.0);
+                            if chrome_menu_item(ui, "New tab", "ctrl+t", width - 12.0) {
+                                want_new_tab = true;
+                                close_menu = true;
+                            }
+                            if chrome_menu_item(
+                                ui,
+                                "History and bookmarks",
+                                "ctrl+h",
+                                width - 12.0,
+                            ) {
+                                want_toggle_panel = true;
+                                close_menu = true;
+                            }
+                            if chrome_menu_item(ui, "Find in page", "ctrl+f", width - 12.0) {
+                                want_find = true;
+                                close_menu = true;
+                            }
+                            if chrome_menu_item(ui, "Save as PDF", "ctrl+p", width - 12.0) {
+                                want_print_pdf = true;
+                                close_menu = true;
+                            }
+                        });
+                    menu_rect = inner.response.rect;
+                });
+            let outside = ctx.input(|i| {
+                i.pointer.any_pressed()
+                    && i.pointer.interact_pos().is_some_and(|p| {
+                        !menu_rect.contains(p) && !menu_anchor.is_some_and(|a| a.contains(p))
+                    })
+            });
+            if esc || outside || close_menu {
+                self.menu_open = false;
+            }
+        }
+        if want_find {
+            self.find.open = true;
+            ctx.memory_mut(|m| m.request_focus(self.find_id));
+        }
 
         let mut status_line = match &self.last_error {
             Some(e) => format!("{} | {}", self.status, e),
@@ -2287,9 +2798,9 @@ impl eframe::App for App {
             status_line = format!("{status_line} | loading");
         }
         let status_color = if self.connected {
-            Color32::DARK_GRAY
+            COLOR_MUTED
         } else {
-            Color32::from_rgb(180, 40, 40)
+            COLOR_DANGER
         };
         self.perf_shown = self.perf.sample();
         ctx.request_repaint_after(Duration::from_millis(500));
@@ -2298,7 +2809,7 @@ impl eframe::App for App {
             let perf_text = self.perf_shown.map(format_usage);
             let perf_w = perf_text.as_ref().map_or(0.0, |text| {
                 ui.painter()
-                    .layout_no_wrap(text.clone(), status_font.clone(), Color32::DARK_GRAY)
+                    .layout_no_wrap(text.clone(), status_font.clone(), COLOR_MUTED)
                     .size()
                     .x
             });
@@ -2325,7 +2836,7 @@ impl eframe::App for App {
                             egui::Label::new(
                                 egui::RichText::new(text)
                                     .font(status_font)
-                                    .color(Color32::DARK_GRAY),
+                                    .color(COLOR_MUTED),
                             )
                             .selectable(false),
                         );
@@ -2411,7 +2922,7 @@ impl eframe::App for App {
                         ui.add(egui::Label::new(
                             egui::RichText::new("no downloads")
                                 .size(11.0)
-                                .color(Color32::GRAY),
+                                .color(COLOR_MUTED),
                         ));
                     }
                     for (name, state, path) in &downloads {
@@ -2424,7 +2935,7 @@ impl eframe::App for App {
                         if !path.is_empty() {
                             ui.add(
                                 egui::Label::new(
-                                    egui::RichText::new(path).size(10.0).color(Color32::GRAY),
+                                    egui::RichText::new(path).size(10.0).color(COLOR_MUTED),
                                 )
                                 .truncate(),
                             );
@@ -2437,7 +2948,7 @@ impl eframe::App for App {
                             ui.strong("bookmarks");
                             if bookmark_items.is_empty() {
                                 ui.add(egui::Label::new(
-                                    egui::RichText::new("empty").size(11.0).color(Color32::GRAY),
+                                    egui::RichText::new("empty").size(11.0).color(COLOR_MUTED),
                                 ));
                             }
                             for (title, url) in &bookmark_items {
@@ -2457,7 +2968,7 @@ impl eframe::App for App {
                                     egui::Label::new(
                                         egui::RichText::new(truncate_chars(url, 50))
                                             .size(10.0)
-                                            .color(Color32::GRAY),
+                                            .color(COLOR_MUTED),
                                     )
                                     .truncate(),
                                 );
@@ -2467,7 +2978,7 @@ impl eframe::App for App {
                             ui.strong("history");
                             if history_items.is_empty() {
                                 ui.add(egui::Label::new(
-                                    egui::RichText::new("empty").size(11.0).color(Color32::GRAY),
+                                    egui::RichText::new("empty").size(11.0).color(COLOR_MUTED),
                                 ));
                             }
                             for (title, url) in &history_items {
@@ -2487,7 +2998,7 @@ impl eframe::App for App {
                                     egui::Label::new(
                                         egui::RichText::new(truncate_chars(url, 50))
                                             .size(10.0)
-                                            .color(Color32::GRAY),
+                                            .color(COLOR_MUTED),
                                     )
                                     .truncate(),
                                 );
@@ -2510,34 +3021,34 @@ impl eframe::App for App {
             // a focusable widget registered every pass, so egui's dead-man switch keeps page focus between keystrokes
             let _ = ui.interact(rect, self.page_id, egui::Sense::click());
             let painter = ui.painter_at(rect);
-            painter.rect_filled(rect, 0.0, Color32::WHITE);
+            painter.rect_filled(rect, 0.0, COLOR_CHROME);
             if let Some(tab) = self
                 .active
                 .as_ref()
                 .and_then(|id| self.tabs.iter().find(|t| &t.id == id))
             {
                 if let Some(err) = &tab.load_error {
-                    painter.rect_filled(rect, 0.0, Color32::from_rgb(250, 248, 245));
+                    painter.rect_filled(rect, 0.0, Color32::from_rgb(0x1d, 0x1f, 0x23));
                     painter.text(
                         pos2(rect.center().x, rect.center().y - 34.0),
                         egui::Align2::CENTER_CENTER,
                         "This page could not be loaded",
                         egui::FontId::proportional(20.0),
-                        Color32::from_rgb(35, 35, 35),
+                        COLOR_TEXT,
                     );
                     painter.text(
                         pos2(rect.center().x, rect.center().y),
                         egui::Align2::CENTER_CENTER,
                         &tab.url,
                         egui::FontId::proportional(14.0),
-                        Color32::from_rgb(60, 60, 60),
+                        COLOR_MUTED,
                     );
                     painter.text(
                         pos2(rect.center().x, rect.center().y + 26.0),
                         egui::Align2::CENTER_CENTER,
                         err,
                         egui::FontId::proportional(13.0),
-                        Color32::from_rgb(170, 45, 45),
+                        COLOR_DANGER,
                     );
                 } else {
                     match &tab.tex {
@@ -2561,7 +3072,7 @@ impl eframe::App for App {
                                     "loading"
                                 },
                                 egui::FontId::proportional(14.0),
-                                Color32::GRAY,
+                                COLOR_MUTED,
                             );
                         }
                     }
@@ -2580,7 +3091,7 @@ impl eframe::App for App {
                 ctx.request_repaint_after(until.saturating_duration_since(Instant::now()));
             }
             if !self.connected {
-                painter.rect_filled(rect, 0.0, Color32::from_rgb(252, 250, 248));
+                painter.rect_filled(rect, 0.0, Color32::from_rgb(0x1d, 0x1f, 0x23));
                 let headline = if self.tabs.is_empty() {
                     "connecting to the engine..."
                 } else {
@@ -2591,14 +3102,14 @@ impl eframe::App for App {
                     egui::Align2::CENTER_CENTER,
                     headline,
                     egui::FontId::proportional(19.0),
-                    Color32::from_rgb(150, 40, 40),
+                    COLOR_DANGER,
                 );
                 painter.text(
                     pos2(rect.center().x, rect.center().y + 18.0),
                     egui::Align2::CENTER_CENTER,
                     &self.status,
                     egui::FontId::proportional(12.0),
-                    Color32::from_rgb(90, 90, 90),
+                    COLOR_MUTED,
                 );
             }
             rect
@@ -2964,9 +3475,9 @@ fn file_dialog_command(tab: TabId, backend_node_id: u64, path: Option<String>) -
 
 fn security_label(url: &str) -> Option<(&'static str, Color32)> {
     if url.starts_with("https://") {
-        Some(("secure", Color32::from_rgb(60, 118, 61)))
+        Some(("secure", Color32::from_rgb(0x81, 0xc9, 0x95)))
     } else if url.starts_with("http://") {
-        Some(("not secure", Color32::from_rgb(180, 95, 20)))
+        Some(("not secure", Color32::from_rgb(0xe8, 0xa0, 0x5b)))
     } else {
         None
     }
