@@ -40,6 +40,7 @@ const COLOR_ICON: Color32 = Color32::from_rgb(0xd5, 0xd9, 0xde);
 const COLOR_ICON_DISABLED: Color32 = Color32::from_rgb(0x5e, 0x63, 0x6b);
 const COLOR_ACCENT: Color32 = Color32::from_rgb(0x7f, 0xb0, 0xff);
 const COLOR_DANGER: Color32 = Color32::from_rgb(0xf2, 0x8b, 0x82);
+const ICON_PX: f32 = 20.0;
 const FOCUS_RING_COLOR: Color32 = Color32::from_rgb(0x1a, 0x73, 0xe8);
 // #5b7cf0 at 107/255 alpha, stored premultiplied so it can be a const
 const COPY_OVERLAY_COLOR: Color32 = Color32::from_rgba_premultiplied(38, 52, 101, 107);
@@ -353,113 +354,77 @@ enum Glyph {
     Stop,
     Bookmark,
     Menu,
-    Close,
     Plus,
 }
 
-fn paint_glyph(painter: &egui::Painter, rect: Rect, glyph: Glyph, color: Color32, filled: bool) {
-    let c = rect.center();
-    let r = rect.width().min(rect.height()) * 0.21;
-    let stroke = Stroke::new(1.7, color);
-    match glyph {
-        Glyph::Back => {
-            painter.add(egui::Shape::line(
-                vec![
-                    pos2(c.x + r * 0.55, c.y - r),
-                    pos2(c.x - r * 0.5, c.y),
-                    pos2(c.x + r * 0.55, c.y + r),
-                ],
-                stroke,
-            ));
+#[derive(Clone)]
+struct Icons {
+    back: TextureHandle,
+    forward: TextureHandle,
+    reload: TextureHandle,
+    stop: TextureHandle,
+    bookmark: TextureHandle,
+    bookmark_filled: TextureHandle,
+    menu: TextureHandle,
+    close: TextureHandle,
+    plus: TextureHandle,
+}
+
+fn decode_icon(bytes: &[u8]) -> ColorImage {
+    let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    let mut reader = decoder.read_info().expect("embedded icon png");
+    let mut buf = vec![0; reader.output_buffer_size().expect("icon buffer")];
+    let info = reader.next_frame(&mut buf).expect("icon frame");
+    assert_eq!(info.color_type, png::ColorType::Rgba);
+    assert_eq!(info.bit_depth, png::BitDepth::Eight);
+    ColorImage::from_rgba_unmultiplied(
+        [info.width as usize, info.height as usize],
+        &buf[..info.buffer_size()],
+    )
+}
+
+impl Icons {
+    fn load(ctx: &egui::Context) -> Self {
+        let load = |name: &str, bytes: &[u8]| {
+            ctx.load_texture(
+                format!("icon-{name}"),
+                decode_icon(bytes),
+                TextureOptions::LINEAR,
+            )
+        };
+        Self {
+            back: load("back", include_bytes!("../assets/icons/back.png")),
+            forward: load("forward", include_bytes!("../assets/icons/forward.png")),
+            reload: load("reload", include_bytes!("../assets/icons/reload.png")),
+            stop: load("stop", include_bytes!("../assets/icons/stop.png")),
+            bookmark: load("bookmark", include_bytes!("../assets/icons/bookmark.png")),
+            bookmark_filled: load(
+                "bookmark_filled",
+                include_bytes!("../assets/icons/bookmark_filled.png"),
+            ),
+            menu: load("menu", include_bytes!("../assets/icons/menu.png")),
+            close: load("close", include_bytes!("../assets/icons/close.png")),
+            plus: load("plus", include_bytes!("../assets/icons/plus.png")),
         }
-        Glyph::Forward => {
-            painter.add(egui::Shape::line(
-                vec![
-                    pos2(c.x - r * 0.55, c.y - r),
-                    pos2(c.x + r * 0.5, c.y),
-                    pos2(c.x - r * 0.55, c.y + r),
-                ],
-                stroke,
-            ));
-        }
-        Glyph::Reload => {
-            let radius = r * 0.98;
-            let start = -0.48_f32;
-            let end = 5.18_f32;
-            let steps = 26;
-            let mut points = Vec::with_capacity(steps + 1);
-            for i in 0..=steps {
-                let a = start + (end - start) * i as f32 / steps as f32;
-                points.push(pos2(c.x + radius * a.cos(), c.y + radius * a.sin()));
-            }
-            painter.add(egui::Shape::line(points, Stroke::new(1.8, color)));
-            let tip = pos2(c.x + radius * end.cos(), c.y + radius * end.sin());
-            let tx = -end.sin();
-            let ty = end.cos();
-            let len = r * 0.78;
-            let wing = r * 0.5;
-            let bx = tip.x - tx * len;
-            let by = tip.y - ty * len;
-            let px = -ty;
-            let py = tx;
-            painter.add(egui::Shape::convex_polygon(
-                vec![
-                    tip,
-                    pos2(bx + px * wing, by + py * wing),
-                    pos2(bx - px * wing, by - py * wing),
-                ],
-                color,
-                Stroke::NONE,
-            ));
-        }
-        Glyph::Stop => {
-            painter.rect_filled(
-                Rect::from_center_size(c, egui::vec2(r * 1.15, r * 1.15)),
-                2.0,
-                color,
-            );
-        }
-        Glyph::Bookmark => {
-            let pts = vec![
-                pos2(c.x - r * 0.72, c.y - r * 0.95),
-                pos2(c.x + r * 0.72, c.y - r * 0.95),
-                pos2(c.x + r * 0.72, c.y + r * 0.95),
-                pos2(c.x, c.y + r * 0.28),
-                pos2(c.x - r * 0.72, c.y + r * 0.95),
-            ];
-            painter.add(egui::Shape::Path(egui::epaint::PathShape {
-                points: pts,
-                closed: true,
-                fill: if filled { color } else { Color32::TRANSPARENT },
-                stroke: stroke.into(),
-            }));
-        }
-        Glyph::Menu => {
-            for dy in [-r * 0.72, 0.0, r * 0.72] {
-                painter.line_segment(
-                    [
-                        pos2(c.x - r * 1.0, c.y + dy),
-                        pos2(c.x + r * 1.0, c.y + dy),
-                    ],
-                    stroke,
-                );
-            }
-        }
-        Glyph::Close => {
-            let d = r * 0.56;
-            painter.line_segment([pos2(c.x - d, c.y - d), pos2(c.x + d, c.y + d)], stroke);
-            painter.line_segment([pos2(c.x - d, c.y + d), pos2(c.x + d, c.y - d)], stroke);
-        }
-        Glyph::Plus => {
-            let d = r * 0.72;
-            painter.line_segment([pos2(c.x - d, c.y), pos2(c.x + d, c.y)], stroke);
-            painter.line_segment([pos2(c.x, c.y - d), pos2(c.x, c.y + d)], stroke);
+    }
+
+    fn texture(&self, glyph: Glyph, filled: bool) -> &TextureHandle {
+        match glyph {
+            Glyph::Back => &self.back,
+            Glyph::Forward => &self.forward,
+            Glyph::Reload => &self.reload,
+            Glyph::Stop => &self.stop,
+            Glyph::Bookmark if filled => &self.bookmark_filled,
+            Glyph::Bookmark => &self.bookmark,
+            Glyph::Menu => &self.menu,
+            Glyph::Plus => &self.plus,
         }
     }
 }
 
 fn icon_button(
     ui: &mut egui::Ui,
+    icons: &Icons,
     glyph: Glyph,
     enabled: bool,
     active: bool,
@@ -490,7 +455,14 @@ fn icon_button(
     } else {
         COLOR_ICON
     };
-    paint_glyph(ui.painter(), rect, glyph, color, active);
+    let tex = icons.texture(glyph, active && glyph == Glyph::Bookmark);
+    let icon_rect = Rect::from_center_size(rect.center(), egui::vec2(ICON_PX, ICON_PX));
+    ui.painter().image(
+        tex.id(),
+        icon_rect,
+        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+        color,
+    );
     let resp = if enabled {
         resp.on_hover_cursor(CursorIcon::PointingHand)
     } else {
@@ -1038,6 +1010,7 @@ pub struct App {
     perf: PerfCounter,
     perf_shown: Option<Usage>,
     menu_open: bool,
+    icons: Icons,
 }
 
 impl App {
@@ -1049,6 +1022,7 @@ impl App {
         data_dir: std::path::PathBuf,
     ) -> Self {
         apply_theme(&cc.egui_ctx);
+        let icons = Icons::load(&cc.egui_ctx);
         let store = Store::open(data_dir);
         let downloads: Vec<DownloadItem> = store
             .downloads
@@ -1114,6 +1088,7 @@ impl App {
             perf: PerfCounter::new(),
             perf_shown: None,
             menu_open: false,
+            icons,
         }
     }
 
@@ -2398,6 +2373,7 @@ impl eframe::App for App {
 
         let mut omnibox = std::mem::take(&mut self.omnibox);
         let omnibox_id = self.omnibox_id;
+        let icons = self.icons.clone();
         let active_id = self.active.clone();
         let tab_items: Vec<TabView> = self
             .tabs
@@ -2528,12 +2504,13 @@ impl eframe::App for App {
                                 COLOR_TEXT,
                             );
                         if show_close {
-                            paint_glyph(
-                                painter,
-                                close_rect,
-                                Glyph::Close,
+                            let close_icon =
+                                Rect::from_center_size(close_center, egui::vec2(14.0, 14.0));
+                            painter.image(
+                                icons.close.id(),
+                                close_icon,
+                                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
                                 if close_hover { COLOR_TEXT } else { COLOR_MUTED },
-                                false,
                             );
                         }
                         let resp = resp
@@ -2551,7 +2528,8 @@ impl eframe::App for App {
                             }
                         }
                     }
-                    if icon_button(ui, Glyph::Plus, true, false, "new tab (ctrl+t)", 26.0).clicked()
+                    if icon_button(ui, &icons, Glyph::Plus, true, false, "new tab (ctrl+t)", 26.0)
+                        .clicked()
                     {
                         want_new_tab = true;
                     }
@@ -2575,6 +2553,7 @@ impl eframe::App for App {
                     ui.set_min_height(30.0);
                     if icon_button(
                         ui,
+                        &icons,
                         Glyph::Back,
                         can_back && self.connected,
                         false,
@@ -2587,6 +2566,7 @@ impl eframe::App for App {
                     }
                     if icon_button(
                         ui,
+                        &icons,
                         Glyph::Forward,
                         can_forward && self.connected,
                         false,
@@ -2605,6 +2585,7 @@ impl eframe::App for App {
                     };
                     if icon_button(
                         ui,
+                        &icons,
                         reload_glyph,
                         reload_enabled,
                         false,
@@ -2626,6 +2607,7 @@ impl eframe::App for App {
                     ui.add_space(2.0);
                     if icon_button(
                         ui,
+                        &icons,
                         Glyph::Bookmark,
                         can_bookmark,
                         is_bookmarked,
@@ -2659,7 +2641,7 @@ impl eframe::App for App {
                                         egui::vec2(inner_w, 28.0),
                                         egui::Layout::left_to_right(egui::Align::Center),
                                         |ui| {
-                                            ui.spacing_mut().item_spacing = egui::vec2(8.0, 0.0);
+                                            ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
                                             let row_left = ui.max_rect().left();
                                             let sec = active_url
                                                 .as_deref()
@@ -2677,31 +2659,30 @@ impl eframe::App for App {
                                                     .x;
                                                 ui.add_space(w + 8.0);
                                             }
-                                            let resp = ui.add(
-                                                egui::TextEdit::singleline(&mut omnibox)
-                                                    .id(omnibox_id)
-                                                    .frame(egui::Frame::NONE)
-                                                    .margin(Margin::same(0))
-                                                    .font(sec_font.clone())
-                                                    .text_color(COLOR_TEXT)
-                                                    .desired_width(f32::INFINITY)
-                                                    .hint_text(
-                                                        egui::RichText::new(
-                                                            "search or enter address",
-                                                        )
+                                            let output = egui::TextEdit::singleline(&mut omnibox)
+                                                .id(omnibox_id)
+                                                .frame(egui::Frame::NONE)
+                                                .margin(Margin::same(0))
+                                                .font(sec_font.clone())
+                                                .text_color(COLOR_TEXT)
+                                                .desired_width(f32::INFINITY)
+                                                .hint_text(
+                                                    egui::RichText::new("search or enter address")
                                                         .color(COLOR_MUTED),
-                                                    ),
-                                            );
+                                                )
+                                                .show(ui);
                                             if let Some((label, color)) = sec {
+                                                let center_y = output.galley_pos.y
+                                                    + output.galley.size().y * 0.5;
                                                 ui.painter().text(
-                                                    pos2(row_left, resp.rect.center().y),
+                                                    pos2(row_left, center_y),
                                                     egui::Align2::LEFT_CENTER,
                                                     label,
                                                     sec_font.clone(),
                                                     color,
                                                 );
                                             }
-                                            if resp.lost_focus()
+                                            if output.response.lost_focus()
                                                 && ui.input(|i| i.key_pressed(Key::Enter))
                                             {
                                                 navigate_input = Some(omnibox.clone());
@@ -2711,8 +2692,15 @@ impl eframe::App for App {
                                 });
                         },
                     );
-                    let menu_resp =
-                        icon_button(ui, Glyph::Menu, true, self.menu_open, "menu", 30.0);
+                    let menu_resp = icon_button(
+                        ui,
+                        &icons,
+                        Glyph::Menu,
+                        true,
+                        self.menu_open,
+                        "menu",
+                        30.0,
+                    );
                     if menu_resp.clicked() {
                         self.menu_open = !self.menu_open;
                     }
@@ -4534,6 +4522,21 @@ mod tests {
         assert_eq!(security_label("http://127.0.0.1:8765/").map(|x| x.0), Some("not secure"));
         assert_eq!(security_label("about:blank"), None);
         assert_eq!(security_label(""), None);
+    }
+
+    #[test]
+    fn embedded_icons_decode_to_rgba() {
+        use super::decode_icon;
+        for bytes in [
+            include_bytes!("../assets/icons/back.png").as_slice(),
+            include_bytes!("../assets/icons/reload.png").as_slice(),
+            include_bytes!("../assets/icons/bookmark_filled.png").as_slice(),
+            include_bytes!("../assets/icons/menu.png").as_slice(),
+        ] {
+            let image = decode_icon(bytes);
+            assert_eq!(image.resolution(), [64, 64]);
+            assert!(image.pixels().iter().any(|p| p.a() > 0));
+        }
     }
 
     #[test]
