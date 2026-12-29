@@ -1,6 +1,8 @@
+use std::collections::{HashMap, VecDeque};
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
+use base64::Engine as _;
 use eframe::egui::{
     self, Color32, ColorImage, Event, Key, Modifiers, PointerButton, Pos2, Rect, TextureHandle,
     TextureOptions, ViewportCommand, pos2,
@@ -17,6 +19,13 @@ const LINE_PX: f32 = 53.0;
 const NOTICE_DURATION: Duration = Duration::from_secs(2);
 const COPY_OVERLAY_DURATION: Duration = Duration::from_millis(1100);
 const TAB_LABEL_CHARS: usize = 22;
+const FAVICON_SIZE: usize = 16;
+const FAVICON_PX: f32 = 16.0;
+const FAVICON_CACHE_MAX: usize = 64;
+const FAVICON_SETTLE: Duration = Duration::from_millis(350);
+const FAVICON_MAX_WAIT: Duration = Duration::from_millis(1500);
+const FAVICON_RETRY: Duration = Duration::from_millis(800);
+const FAVICON_MAX_TRIES: u8 = 2;
 const FOCUS_RING_COLOR: Color32 = Color32::from_rgb(0x1a, 0x73, 0xe8);
 // #5b7cf0 at 107/255 alpha, stored premultiplied so it can be a const
 const COPY_OVERLAY_COLOR: Color32 = Color32::from_rgba_premultiplied(38, 52, 101, 107);
@@ -112,6 +121,76 @@ const COPY_SELECTION_SCRIPT: &str = r#"(() => {
   }
 })()"#;
 const BLUR_ACTIVE_SCRIPT: &str = "(() => { const a = document.activeElement; if (a && a !== document.body && typeof a.blur === 'function') a.blur(); return ''; })()";
+const FAVICON_SCRIPT: &str = r#"(async () => {
+  try {
+    const size = 16;
+    const none = () => JSON.stringify({ none: true });
+    const links = Array.from(document.querySelectorAll('link[rel~="icon" i], link[rel~="apple-touch-icon" i], link[rel~="apple-touch-icon-precomposed" i]'));
+    const icons = [];
+    const touches = [];
+    const add = (list, value) => {
+      if (!value) return;
+      try {
+        const url = new URL(value, document.baseURI).href;
+        if (!/^(https?:|data:image\/)/i.test(url) || url.length > 8192) return;
+        if (!list.includes(url)) list.push(url);
+      } catch (_) {}
+    };
+    for (const l of links) {
+      const rel = (l.getAttribute('rel') || '').toLowerCase().split(/\s+/);
+      if (rel.includes('icon')) add(icons, l.getAttribute('href'));
+      else add(touches, l.getAttribute('href'));
+    }
+    const page = new URL(location.href);
+    if (page.protocol === 'http:' || page.protocol === 'https:') {
+      add(touches, page.origin + '/favicon.ico');
+    }
+    const candidates = icons.concat(touches);
+    const load = (src, cors) => new Promise((resolve) => {
+      const img = new Image();
+      let done = false;
+      const finish = (v) => { if (!done) { done = true; resolve(v); } };
+      if (cors) img.crossOrigin = 'anonymous';
+      img.onload = () => finish(img);
+      img.onerror = () => finish(null);
+      setTimeout(() => finish(null), 3000);
+      img.src = src;
+    });
+    for (const src of candidates) {
+      let img = await load(src, true);
+      if (!img || !img.naturalWidth) img = await load(src, false);
+      if (!img || !img.naturalWidth) continue;
+      try {
+        const w = img.naturalWidth;
+        const h = img.naturalHeight;
+        if (w < 1 || h < 1 || w > 1024 || h > 1024) continue;
+        const canvas = document.createElement('canvas');
+        canvas.width = size;
+        canvas.height = size;
+        const g = canvas.getContext('2d');
+        if (!g) return none();
+        g.imageSmoothingEnabled = true;
+        if ('imageSmoothingQuality' in g) g.imageSmoothingQuality = 'high';
+        const scale = Math.min(size / w, size / h);
+        const dw = Math.max(1, Math.round(w * scale));
+        const dh = Math.max(1, Math.round(h * scale));
+        g.drawImage(img, Math.floor((size - dw) / 2), Math.floor((size - dh) / 2), dw, dh);
+        const data = g.getImageData(0, 0, size, size).data;
+        let visible = false;
+        for (let i = 3; i < data.length; i += 4) {
+          if (data[i] > 0) { visible = true; break; }
+        }
+        if (!visible) continue;
+        let bin = '';
+        for (let i = 0; i < data.length; i++) bin += String.fromCharCode(data[i]);
+        return JSON.stringify({ rgba: btoa(bin) });
+      } catch (_) {}
+    }
+    return none();
+  } catch (_) {
+    return JSON.stringify({ none: true });
+  }
+})()"#;
 
 fn link_hit_script(x: f32, y: f32) -> String {
     format!(
@@ -271,6 +350,87 @@ fn parse_link_hit(raw: &str) -> Option<(String, Vec<[f32; 4]>)> {
     Some((href, parse_rects(value.get("rects"))))
 }
 
+fn favicon_origin(url: &str) -> Option<String> {
+    let (scheme, rest) = url.split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    if host.is_empty() {
+        return None;
+    }
+    Some(format!("{scheme}://{}", host.to_ascii_lowercase()))
+}
+
+enum FaviconOutcome {
+    Icon(ColorImage),
+    None,
+    Invalid,
+}
+
+fn parse_favicon_payload(raw: &str) -> FaviconOutcome {
+    let Ok(value) = serde_json::from_str::<Value>(raw) else {
+        return FaviconOutcome::Invalid;
+    };
+    if value.get("none").and_then(Value::as_bool) == Some(true) {
+        return FaviconOutcome::None;
+    }
+    let Some(encoded) = value.get("rgba").and_then(Value::as_str) else {
+        return FaviconOutcome::Invalid;
+    };
+    let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(encoded) else {
+        return FaviconOutcome::Invalid;
+    };
+    if bytes.len() != FAVICON_SIZE * FAVICON_SIZE * 4 {
+        return FaviconOutcome::Invalid;
+    }
+    let image = ColorImage::from_rgba_unmultiplied([FAVICON_SIZE, FAVICON_SIZE], &bytes);
+    if !image.pixels().iter().any(|p| p.a() > 0) {
+        return FaviconOutcome::None;
+    }
+    FaviconOutcome::Icon(image)
+}
+
+struct FaviconCache {
+    entries: HashMap<String, Option<TextureHandle>>,
+    order: VecDeque<String>,
+}
+
+impl FaviconCache {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn get(&self, origin: &str) -> Option<Option<TextureHandle>> {
+        self.entries.get(origin).cloned()
+    }
+
+    fn insert(&mut self, origin: String, tex: Option<TextureHandle>) {
+        if let Some(slot) = self.entries.get_mut(&origin) {
+            *slot = tex;
+            return;
+        }
+        while self.entries.len() >= FAVICON_CACHE_MAX {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+        self.order.push_back(origin.clone());
+        self.entries.insert(origin, tex);
+    }
+}
+
+struct FaviconProbe {
+    tab: TabId,
+    origin: String,
+}
+
 fn css_rect_to_screen(r: [f32; 4], rect: Rect, css_w: f32, css_h: f32) -> Option<Rect> {
     if css_w <= 0.0 || css_h <= 0.0 || rect.width() <= 0.0 || rect.height() <= 0.0 {
         return None;
@@ -357,6 +517,11 @@ struct Tab {
     title: String,
     url: String,
     tex: Option<TextureHandle>,
+    favicon: Option<TextureHandle>,
+    favicon_origin: Option<String>,
+    favicon_due: Option<Instant>,
+    favicon_deadline: Option<Instant>,
+    favicon_tries: u8,
     css_w: f32,
     css_h: f32,
     zoom: f32,
@@ -364,6 +529,13 @@ struct Tab {
     hist_len: i64,
     loading: bool,
     load_error: Option<String>,
+}
+
+struct TabView {
+    id: TabId,
+    label: String,
+    active: bool,
+    favicon: Option<TextureHandle>,
 }
 
 struct DialogState {
@@ -579,6 +751,8 @@ pub struct App {
     restore_remaining: usize,
     context_menu: Option<ContextMenu>,
     ctx_probe: Option<(u64, Pos2)>,
+    favicons: FaviconCache,
+    favicon_probes: HashMap<u64, FaviconProbe>,
     pending_page_tabs: Vec<(Modifiers, bool)>,
     pending_dialog_tabs: Vec<Modifiers>,
     notice: Option<(String, Instant)>,
@@ -652,6 +826,8 @@ impl App {
             restore_remaining: 0,
             context_menu: None,
             ctx_probe: None,
+            favicons: FaviconCache::new(),
+            favicon_probes: HashMap::new(),
             pending_page_tabs: Vec::new(),
             pending_dialog_tabs: Vec::new(),
             notice: None,
@@ -715,6 +891,171 @@ impl App {
     fn invalidate_copy(&mut self) {
         self.copy_tag = None;
         self.copy_overlay = None;
+    }
+
+    fn sync_favicon(&mut self, tab_id: &str, url_changed: bool) {
+        let now = Instant::now();
+        let Some(index) = self.tabs.iter().position(|t| t.id == tab_id) else {
+            return;
+        };
+        let url = self.tabs[index].url.clone();
+        let failed = self.tabs[index].load_error.is_some();
+        let origin = if failed { None } else { favicon_origin(&url) };
+        if url_changed {
+            let tab = &mut self.tabs[index];
+            tab.favicon_tries = 0;
+            tab.favicon_due = None;
+            tab.favicon_deadline = None;
+        }
+        let Some(origin) = origin else {
+            let tab = &mut self.tabs[index];
+            tab.favicon = None;
+            tab.favicon_origin = None;
+            tab.favicon_due = None;
+            tab.favicon_deadline = None;
+            return;
+        };
+        if self.tabs[index].favicon_origin.as_deref() != Some(origin.as_str()) {
+            let tab = &mut self.tabs[index];
+            tab.favicon = None;
+            tab.favicon_origin = Some(origin.clone());
+            tab.favicon_due = None;
+            tab.favicon_deadline = None;
+        }
+        if let Some(cached) = self.favicons.get(&origin) {
+            let tab = &mut self.tabs[index];
+            tab.favicon = cached;
+            tab.favicon_due = None;
+            tab.favicon_deadline = None;
+            return;
+        }
+        let tab = &mut self.tabs[index];
+        if tab.favicon_tries >= FAVICON_MAX_TRIES {
+            tab.favicon_due = None;
+            return;
+        }
+        let deadline = *tab.favicon_deadline.get_or_insert(now + FAVICON_MAX_WAIT);
+        tab.favicon_due = Some((now + FAVICON_SETTLE).min(deadline));
+    }
+
+    fn pump_favicons(&mut self) {
+        if !self.connected {
+            return;
+        }
+        let now = Instant::now();
+        let due: Vec<(TabId, String)> = self
+            .tabs
+            .iter()
+            .filter_map(|t| {
+                let due = t.favicon_due?;
+                if now < due || t.load_error.is_some() {
+                    return None;
+                }
+                let origin = favicon_origin(&t.url)?;
+                Some((t.id.clone(), origin))
+            })
+            .collect();
+        for (id, origin) in due {
+            let Some(index) = self.tabs.iter().position(|t| t.id == id) else {
+                continue;
+            };
+            if self.tabs[index].favicon_due.is_none()
+                || self.tabs[index].favicon_origin.as_deref() != Some(origin.as_str())
+            {
+                continue;
+            }
+            if let Some(cached) = self.favicons.get(&origin) {
+                let tab = &mut self.tabs[index];
+                tab.favicon = cached;
+                tab.favicon_due = None;
+                tab.favicon_deadline = None;
+                continue;
+            }
+            if self
+                .favicon_probes
+                .values()
+                .any(|p| p.origin.as_str() == origin.as_str())
+            {
+                continue;
+            }
+            let tab = &mut self.tabs[index];
+            if tab.favicon_tries >= FAVICON_MAX_TRIES {
+                tab.favicon_due = None;
+                continue;
+            }
+            tab.favicon_tries += 1;
+            tab.favicon_due = None;
+            let tag = self.next_eval_tag;
+            self.next_eval_tag += 1;
+            self.favicon_probes.insert(
+                tag,
+                FaviconProbe {
+                    tab: id.clone(),
+                    origin,
+                },
+            );
+            self.send(Cmd::Eval {
+                tab: id,
+                tag,
+                script: FAVICON_SCRIPT.to_string(),
+            });
+        }
+    }
+
+    fn apply_favicon(&mut self, origin: &str, tex: Option<TextureHandle>) {
+        for tab in self.tabs.iter_mut() {
+            if tab.load_error.is_none() && favicon_origin(&tab.url).as_deref() == Some(origin) {
+                tab.favicon = tex.clone();
+                tab.favicon_origin = Some(origin.to_string());
+                tab.favicon_due = None;
+                tab.favicon_deadline = None;
+            }
+        }
+    }
+
+    fn on_favicon_eval(
+        &mut self,
+        ctx: &egui::Context,
+        probe: FaviconProbe,
+        error: Option<String>,
+        value: Value,
+    ) {
+        let now = Instant::now();
+        let outcome = if error.is_some() {
+            FaviconOutcome::Invalid
+        } else {
+            match value.as_str() {
+                Some(raw) => parse_favicon_payload(raw),
+                None => FaviconOutcome::Invalid,
+            }
+        };
+        match outcome {
+            FaviconOutcome::Icon(image) => {
+                let tex = ctx.load_texture(
+                    format!("favicon-{}", probe.origin),
+                    image,
+                    TextureOptions::LINEAR,
+                );
+                self.favicons
+                    .insert(probe.origin.clone(), Some(tex.clone()));
+                self.apply_favicon(&probe.origin, Some(tex));
+            }
+            FaviconOutcome::None => {
+                self.favicons.insert(probe.origin.clone(), None);
+                self.apply_favicon(&probe.origin, None);
+            }
+            FaviconOutcome::Invalid => {
+                for tab in self.tabs.iter_mut() {
+                    if tab.load_error.is_none()
+                        && favicon_origin(&tab.url).as_deref() == Some(probe.origin.as_str())
+                    {
+                        tab.favicon_deadline = None;
+                        tab.favicon_due =
+                            (tab.favicon_tries < FAVICON_MAX_TRIES).then_some(now + FAVICON_RETRY);
+                    }
+                }
+            }
+        }
     }
 
     fn activate_tab(&mut self, ctx: &egui::Context, id: &str, focus_page: bool) {
@@ -1007,6 +1348,7 @@ impl App {
                         self.dialog = None;
                         self.pending_dialog_tabs.clear();
                         self.invalidate_context_menu();
+                        self.favicon_probes.clear();
                         for t in &mut self.tabs {
                             t.loading = false;
                         }
@@ -1037,6 +1379,11 @@ impl App {
                         title,
                         url: url.clone(),
                         tex: None,
+                        favicon: None,
+                        favicon_origin: None,
+                        favicon_due: None,
+                        favicon_deadline: None,
+                        favicon_tries: 0,
                         css_w: 0.0,
                         css_h: 0.0,
                         zoom,
@@ -1045,6 +1392,7 @@ impl App {
                         loading: false,
                         load_error: None,
                     });
+                    self.sync_favicon(&id, true);
                     let user_new = self.pending_activate;
                     if user_new {
                         self.pending_activate = false;
@@ -1080,6 +1428,11 @@ impl App {
                             title: rt.title,
                             url: rt.url,
                             tex: None,
+                            favicon: None,
+                            favicon_origin: None,
+                            favicon_due: None,
+                            favicon_deadline: None,
+                            favicon_tries: 0,
                             css_w: 0.0,
                             css_h: 0.0,
                             zoom: prior_zooms.get(i).copied().unwrap_or(1.0),
@@ -1092,9 +1445,14 @@ impl App {
                     self.dialog = None;
                     self.pending_dialog_tabs.clear();
                     self.invalidate_copy();
+                    self.favicon_probes.clear();
                     self.restoring = false;
                     self.restore_deadline = None;
                     self.tabs = restored;
+                    let restored_ids: Vec<TabId> = self.tabs.iter().map(|t| t.id.clone()).collect();
+                    for id in &restored_ids {
+                        self.sync_favicon(id, true);
+                    }
                     self.active = active
                         .filter(|id| self.tabs.iter().any(|t| &t.id == id))
                         .or_else(|| self.tabs.first().map(|t| t.id.clone()));
@@ -1139,6 +1497,7 @@ impl App {
                     {
                         self.omnibox = url;
                     }
+                    self.sync_favicon(&id, navigated);
                 }
                 CdpEvent::DownloadStarted { guid, filename } => {
                     self.downloads.push(DownloadItem {
@@ -1229,6 +1588,8 @@ impl App {
                                 format!("{i} of {n}")
                             };
                         }
+                    } else if let Some(probe) = self.favicon_probes.remove(&tag) {
+                        self.on_favicon_eval(ctx, probe, error, value);
                     } else {
                         let hit = if error.is_none() {
                             value
@@ -1262,6 +1623,7 @@ impl App {
                     if self.active.as_deref() == Some(id.as_str()) {
                         self.invalidate_copy();
                     }
+                    self.favicon_probes.retain(|_, probe| probe.tab != id);
                     let Some(pos) = self.tabs.iter().position(|t| t.id == id) else {
                         continue;
                     };
@@ -1334,6 +1696,7 @@ impl App {
                         t.loading = false;
                         t.load_error = Some(error);
                     }
+                    self.sync_favicon(&id, true);
                     if self.active.as_deref() == Some(id.as_str()) {
                         self.invalidate_copy();
                         if !ctx.memory(|m| m.has_focus(self.omnibox_id)) {
@@ -1344,6 +1707,9 @@ impl App {
                 CdpEvent::Loading { id, loading } => {
                     if let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) {
                         t.loading = loading;
+                    }
+                    if !loading {
+                        self.sync_favicon(&id, false);
                     }
                 }
                 CdpEvent::DialogOpened {
@@ -1643,6 +2009,7 @@ impl eframe::App for App {
         let ctx = root.ctx().clone();
         let ctx = &ctx;
         self.drain_events(ctx);
+        self.pump_favicons();
         let dialog_open_at_start = self.dialog.is_some();
         let refocus_page_after_modal = std::mem::take(&mut self.refocus_page);
 
@@ -1712,15 +2079,14 @@ impl eframe::App for App {
         let mut omnibox = std::mem::take(&mut self.omnibox);
         let omnibox_id = self.omnibox_id;
         let active_id = self.active.clone();
-        let tab_items: Vec<(TabId, String, bool)> = self
+        let tab_items: Vec<TabView> = self
             .tabs
             .iter()
-            .map(|t| {
-                (
-                    t.id.clone(),
-                    tab_label(t),
-                    active_id.as_deref() == Some(t.id.as_str()),
-                )
+            .map(|t| TabView {
+                id: t.id.clone(),
+                label: tab_label(t),
+                active: active_id.as_deref() == Some(t.id.as_str()),
+                favicon: t.favicon.clone(),
             })
             .collect();
         let (can_back, can_forward) = self
@@ -1749,12 +2115,19 @@ impl eframe::App for App {
         egui::Panel::top("chrome").show(root, |ui| {
             ui.add_space(2.0);
             ui.horizontal(|ui| {
-                for (id, label, is_active) in &tab_items {
-                    if ui.selectable_label(*is_active, label).clicked() {
-                        want_activate = Some(id.clone());
+                for item in &tab_items {
+                    let resp = if let Some(tex) = &item.favicon {
+                        let icon = egui::Image::from_texture(tex)
+                            .fit_to_exact_size(egui::vec2(FAVICON_PX, FAVICON_PX));
+                        ui.selectable_label(item.active, (icon, item.label.as_str()))
+                    } else {
+                        ui.selectable_label(item.active, item.label.as_str())
+                    };
+                    if resp.clicked() {
+                        want_activate = Some(item.id.clone());
                     }
                     if ui.small_button("x").clicked() {
-                        want_close = Some(id.clone());
+                        want_close = Some(item.id.clone());
                     }
                     ui.add_space(2.0);
                 }
@@ -3482,5 +3855,121 @@ mod tests {
         assert_eq!(security_label("http://127.0.0.1:8765/").map(|x| x.0), Some("not secure"));
         assert_eq!(security_label("about:blank"), None);
         assert_eq!(security_label(""), None);
+    }
+
+    #[test]
+    fn favicon_origin_normalizes_cache_keys() {
+        use super::favicon_origin;
+        assert_eq!(
+            favicon_origin("https://Example.COM/path?q=1#frag").as_deref(),
+            Some("https://example.com")
+        );
+        assert_eq!(
+            favicon_origin("http://127.0.0.1:8765/page").as_deref(),
+            Some("http://127.0.0.1:8765")
+        );
+        assert_eq!(
+            favicon_origin("https://user:pass@Host.test:8443/x").as_deref(),
+            Some("https://host.test:8443")
+        );
+        assert_eq!(favicon_origin("about:blank"), None);
+        assert_eq!(favicon_origin("data:text/html,hi"), None);
+        assert_eq!(favicon_origin("file:///tmp/a.html"), None);
+        assert_eq!(favicon_origin("https://"), None);
+        assert_eq!(favicon_origin("https:///nohost"), None);
+        assert_eq!(favicon_origin(""), None);
+    }
+
+    #[test]
+    fn favicon_payload_parses_icons_and_rejects_bad_data() {
+        use super::{FAVICON_SIZE, FaviconOutcome, parse_favicon_payload};
+        use base64::Engine as _;
+        let b64 = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+
+        let mut clear = vec![0u8; FAVICON_SIZE * FAVICON_SIZE * 4];
+        let blank = format!(r#"{{"rgba":"{}"}}"#, b64(&clear));
+        assert!(matches!(
+            parse_favicon_payload(&blank),
+            FaviconOutcome::None
+        ));
+
+        clear[0] = 255;
+        clear[1] = 128;
+        clear[2] = 0;
+        clear[3] = 255;
+        let payload = format!(r#"{{"rgba":"{}"}}"#, b64(&clear));
+        match parse_favicon_payload(&payload) {
+            FaviconOutcome::Icon(image) => {
+                assert_eq!(image.size(), [FAVICON_SIZE, FAVICON_SIZE]);
+                assert_eq!(image.pixels()[0].a(), 255);
+                assert_eq!(image.pixels()[0].r(), 255);
+                assert_eq!(image.pixels()[0].g(), 128);
+                assert_eq!(image.pixels()[0].b(), 0);
+                assert_eq!(image.pixels()[1].a(), 0);
+            }
+            _ => panic!("valid icon payload must parse"),
+        }
+
+        assert!(matches!(
+            parse_favicon_payload(r#"{"none":true}"#),
+            FaviconOutcome::None
+        ));
+        assert!(matches!(
+            parse_favicon_payload(r#"{"rgba":42}"#),
+            FaviconOutcome::Invalid
+        ));
+        assert!(matches!(
+            parse_favicon_payload(&format!(r#"{{"rgba":"{}"}}"#, b64(&[1, 2, 3, 4]))),
+            FaviconOutcome::Invalid
+        ));
+        assert!(matches!(
+            parse_favicon_payload(r#"{"rgba":"!!!"}"#),
+            FaviconOutcome::Invalid
+        ));
+        assert!(matches!(
+            parse_favicon_payload("not json"),
+            FaviconOutcome::Invalid
+        ));
+        assert!(matches!(parse_favicon_payload(""), FaviconOutcome::Invalid));
+    }
+
+    #[test]
+    fn favicon_cache_bounds_entries_and_keeps_negative_results() {
+        use super::{FAVICON_CACHE_MAX, FaviconCache};
+        use eframe::egui::{self, Color32, ColorImage, TextureOptions};
+        let ctx = egui::Context::default();
+        let image = ColorImage::new([1, 1], vec![Color32::WHITE]);
+        let tex = ctx.load_texture("favicon-test", image, TextureOptions::LINEAR);
+        let mut cache = FaviconCache::new();
+        assert!(cache.get("https://a.test").is_none());
+        cache.insert("https://a.test".to_string(), Some(tex.clone()));
+        assert!(matches!(cache.get("https://a.test"), Some(Some(_))));
+        cache.insert("https://a.test".to_string(), None);
+        assert!(matches!(cache.get("https://a.test"), Some(None)));
+        cache.insert("https://none.test".to_string(), None);
+        assert!(matches!(cache.get("https://none.test"), Some(None)));
+        for i in 0..FAVICON_CACHE_MAX {
+            cache.insert(format!("https://o{i}.test"), Some(tex.clone()));
+        }
+        assert_eq!(cache.entries.len(), FAVICON_CACHE_MAX);
+        assert!(cache.get("https://a.test").is_none());
+        assert!(cache.get("https://none.test").is_none());
+        assert!(matches!(
+            cache.get(&format!("https://o{}.test", FAVICON_CACHE_MAX - 1)),
+            Some(Some(_))
+        ));
+    }
+
+    #[test]
+    fn favicon_script_checks_declared_icons_and_fallback() {
+        use super::FAVICON_SCRIPT;
+        assert!(FAVICON_SCRIPT.contains(r#"link[rel~="icon" i]"#));
+        assert!(FAVICON_SCRIPT.contains("apple-touch-icon"));
+        assert!(FAVICON_SCRIPT.contains("/favicon.ico"));
+        assert!(FAVICON_SCRIPT.contains("new URL("));
+        assert!(FAVICON_SCRIPT.contains("getImageData"));
+        assert!(FAVICON_SCRIPT.contains("btoa("));
+        assert!(FAVICON_SCRIPT.contains("rgba"));
+        assert!(FAVICON_SCRIPT.contains("none"));
     }
 }
