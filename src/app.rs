@@ -3312,8 +3312,10 @@ impl eframe::App for App {
         let active_css = self.active_tab().map(|t| (t.css_w, t.css_h));
         let central = egui::CentralPanel::no_frame().show(root, |ui| {
             let rect = ui.available_rect_before_wrap();
-            // a focusable widget registered every pass, so egui's dead-man switch keeps page focus between keystrokes
-            let _ = ui.interact(rect, self.page_id, egui::Sense::click());
+            if !landing_active {
+                // a focusable widget registered every pass, so egui's dead-man switch keeps page focus between keystrokes
+                let _ = ui.interact(rect, self.page_id, egui::Sense::click());
+            }
             let painter = ui.painter_at(rect);
             painter.rect_filled(rect, 0.0, COLOR_CHROME);
             if let Some(tab) = self
