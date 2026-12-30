@@ -52,15 +52,15 @@ Tiers used below:
 
 ## recommendation
 
-Decision (2026-12-29): bloodline is a human-facing desktop browser and keeps blood-browser as its engine for now. Shell parity ships first. Engine web-platform parity is pursued upstream first and, where a fix cannot wait or is not accepted upstream, in a maintained fork of blood-browser. No blank-slate engine rewrite.
+Decision (2026-12-29): bloodline adopts a fork of Servo (MPL-2.0) as its long-term engine, embedded through libservo in a separate `bloodline-engine` process. Blood-browser is the transitional backend and reference only. Architecture, protocol, shell changes, budgets, gates and kill criteria are in `docs/specs/servo-engine.md`. Shell parity and the swappable engine boundary below still hold; the Blood upstream and fork lane applies only while Blood remains the transitional backend.
 
 1. Shell parity (now): close the desktop-browser gaps owned by the Rust shell (clear data, input/focus, downloads/history/bookmarks/session, find, PDF, profile state, UI parity). Keep the engine behind the existing `Cmd` / `Event` boundary so the backend stays swappable.
 2. Engine parity upstream first: track releases (`v0.1.12` current; `main` carries unreleased input, storage and PDF fixes), file or link issues for shell-relevant gaps, and upgrade when a release lands. Verify each upgrade against `docs/specs/connection.md` workarounds and the parity matrix.
 3. Fork lane: when a fix is needed faster than upstream or upstream will not take it, maintain a fork of blood-browser (branch `parity` cut from release tags) with minimal per-issue patches, rebased onto upstream releases. Build and verify it with `tools/browse-check.mjs`, `tools/m2-engine-check.mjs` and `tools/m0-probe.mjs`; keep the patch list and send upstream PRs where possible.
 4. Trust boundary: until the engine has an audited TLS stack and a sandbox, treat it as trusted-sites and fixtures only. `secure` in the omnibox is a transport label, not a safety claim. The shell boundary keeps a later backend swap cheap if security needs outgrow the fork.
-5. Gates: T1 is measured by the parity matrix and perf budgets on top real sites. Revisit replacing the engine only if upstream plus fork work repeatedly fails those gates; option B/C above remain fallbacks, not the current plan.
+5. Gates: the Servo path gates on WPT/test262 subsets, the parity matrix, real sites and the perf budgets in `docs/specs/servo-engine.md`, with no feature regression against Blood. Option B/C above remain fallbacks only if the Servo spike or parity gates fail.
 
-Blood-specific work worth funding under this decision: TLS audit, sandbox/site isolation, forms and IME input, shell workaround bugs (see `README.md` engine limits), and a Windows-native engine server (upstream issue #303) if local WSL packaging stays a burden.
+Blood-specific work worth funding only while Blood is the transitional backend: TLS audit, sandbox/site isolation, forms and IME input, shell workaround bugs (see `README.md` engine limits), and a Windows-native engine server (upstream issue #303) if local WSL packaging stays a burden.
 
 ## consequences for the shell
 
@@ -115,9 +115,7 @@ Blood-specific work worth funding under this decision: TLS audit, sandbox/site i
 
 ## open questions
 
-- Resolved: bloodline is a human-facing browser; blood-browser stays the engine while shell and upstream/fork parity follow the recommendation above.
-- Windows-only or cross-platform? WebView2 is attractive only if Windows-only.
-- Are Chrome extensions a product requirement, and from which store? This picks CEF/Chromium over WebView2.
-- Is a bundled 150 to 300 MB runtime acceptable, or must the browser stay small?
-- Who owns security response for the Blood engine and the TLS audit budget?
+- Resolved (2026-12-29): bloodline is a human-facing browser and adopts a fork of Servo as its long-term engine; Blood is transitional. See `docs/specs/servo-engine.md`.
+- Open questions for the Servo path (offscreen rendering on Windows, real memory budgets, missing hooks, multiprocess default, media packaging, WPT baseline) live in `docs/specs/servo-engine.md`.
+- Who owns security response for the Blood engine and the TLS audit budget during the transition?
 - Does Blood remain maintained as a separate automation engine, and does it need a Windows-native server (issue #303)?
