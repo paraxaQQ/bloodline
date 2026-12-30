@@ -248,6 +248,7 @@ pub enum Event {
     },
     BrowsingDataCleared {
         origins: usize,
+        cache: bool,
         error: Option<String>,
     },
     Error(String),
@@ -396,12 +397,16 @@ enum Pending {
         op: u64,
         origin: String,
     },
+    ClearCache {
+        op: u64,
+    },
 }
 
 struct ClearState {
     op: u64,
     pending: usize,
     origins: usize,
+    cache: bool,
     errors: Vec<String>,
 }
 
@@ -1253,25 +1258,32 @@ impl Conn {
         self.clear_op += 1;
         let op = self.clear_op;
         let mut errors = Vec::new();
+        let had_origins = !origins.is_empty();
+        let session = self.tabs.values().find_map(|t| t.session.clone());
         let targets: Vec<(String, String)> = if origins.is_empty() {
             Vec::new()
         } else {
-            match self.tabs.values().find_map(|t| t.session.clone()) {
+            match &session {
                 Some(sid) => origins
                     .into_iter()
                     .map(|origin| (sid.clone(), origin))
                     .collect(),
                 None => {
-                    errors.push("site data needs an open page".to_string());
+                    errors.push("cache and site data need an open page".to_string());
                     Vec::new()
                 }
             }
         };
+        let cache = session.is_some();
+        if session.is_none() && !had_origins {
+            errors.push("cache needs an open page".to_string());
+        }
         let origins_count = targets.len();
         self.clear = Some(ClearState {
             op,
-            pending: 1 + targets.len(),
+            pending: 1 + targets.len() + usize::from(cache),
             origins: origins_count,
+            cache,
             errors,
         });
         self.request(
@@ -1286,6 +1298,14 @@ impl Conn {
                 json!({ "origin": origin, "storageTypes": "all" }),
                 Some(&sid),
                 Pending::ClearSite { op, origin },
+            );
+        }
+        if let Some(sid) = session {
+            self.request(
+                "Network.clearBrowserCache",
+                json!({}),
+                Some(&sid),
+                Pending::ClearCache { op },
             );
         }
     }
@@ -1310,6 +1330,7 @@ impl Conn {
         let error = (!state.errors.is_empty()).then(|| state.errors.join("; "));
         let _ = self.events.send(Event::BrowsingDataCleared {
             origins: state.origins,
+            cache: state.cache,
             error,
         });
     }
@@ -1571,6 +1592,9 @@ impl Conn {
                 Some(Pending::ClearSite { op, origin }) => {
                     self.on_clear_step(op, Some(format!("clear {origin}: {msg}")));
                 }
+                Some(Pending::ClearCache { op }) => {
+                    self.on_clear_step(op, Some(format!("clear cache: {msg}")));
+                }
                 Some(Pending::Navigate { tab, url }) => {
                     if let Some(t) = self.tabs.get_mut(&tab) {
                         t.url = url.clone();
@@ -1615,6 +1639,7 @@ impl Conn {
             Some(Pending::Eval { tag }) => self.on_eval(tag, &result),
             Some(Pending::ClearCookies { op }) => self.on_clear_step(op, None),
             Some(Pending::ClearSite { op, .. }) => self.on_clear_step(op, None),
+            Some(Pending::ClearCache { op }) => self.on_clear_step(op, None),
             Some(Pending::Navigate { tab, url }) => {
                 if let Some(err) = result["errorText"].as_str().filter(|s| !s.is_empty()) {
                     if let Some(t) = self.tabs.get_mut(&tab) {
@@ -3894,17 +3919,26 @@ mod tests {
             assert_eq!(msg["params"]["storageTypes"], "all");
             assert_eq!(msg["sessionId"], "s1");
         }
+        let cache = find_sent(&sent, "Network.clearBrowserCache");
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache[0]["sessionId"], "s1");
         let ids: Vec<u64> = cookie
             .iter()
             .chain(site.iter())
+            .chain(cache.iter())
             .map(|m| m["id"].as_u64().unwrap())
             .collect();
         for id in ids {
             conn.on_response(id, &json!({ "result": {} }), &mut None);
         }
         match ev_rx.try_recv() {
-            Ok(Event::BrowsingDataCleared { origins, error }) => {
+            Ok(Event::BrowsingDataCleared {
+                origins,
+                cache,
+                error,
+            }) => {
                 assert_eq!(origins, 2);
+                assert!(cache);
                 assert_eq!(error, None);
             }
             other => panic!("expected BrowsingDataCleared, got {other:?}"),
@@ -3924,8 +3958,13 @@ mod tests {
             &mut None,
         );
         match ev_rx.try_recv() {
-            Ok(Event::BrowsingDataCleared { origins, error }) => {
+            Ok(Event::BrowsingDataCleared {
+                origins,
+                cache,
+                error,
+            }) => {
                 assert_eq!(origins, 0);
+                assert!(!cache);
                 let error = error.expect("error is reported");
                 assert!(error.contains("Network.clearBrowserCookies"), "{error}");
             }
@@ -3945,10 +3984,49 @@ mod tests {
         let id = sent[0]["id"].as_u64().unwrap();
         conn.on_response(id, &json!({ "result": {} }), &mut None);
         match ev_rx.try_recv() {
-            Ok(Event::BrowsingDataCleared { origins, error }) => {
+            Ok(Event::BrowsingDataCleared {
+                origins,
+                cache,
+                error,
+            }) => {
                 assert_eq!(origins, 0);
+                assert!(!cache);
                 let error = error.expect("missing page is reported");
                 assert!(error.contains("open page"), "{error}");
+            }
+            other => panic!("expected BrowsingDataCleared, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn clear_browsing_data_clears_cache_without_origins() {
+        let (mut conn, mut out_rx, ev_rx) = test_conn();
+        conn.tabs
+            .insert("t1".to_string(), tab_with_session("https://a.test/", "s1"));
+        conn.on_cmd(Cmd::ClearBrowsingData { origins: vec![] });
+        let sent = sent_json(&mut out_rx);
+        let cookie = find_sent(&sent, "Network.clearBrowserCookies");
+        let cache = find_sent(&sent, "Network.clearBrowserCache");
+        assert_eq!(cookie.len(), 1);
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache[0]["sessionId"], "s1");
+        let ids: Vec<u64> = cookie
+            .iter()
+            .chain(cache.iter())
+            .map(|m| m["id"].as_u64().unwrap())
+            .collect();
+        for id in ids {
+            conn.on_response(id, &json!({ "result": {} }), &mut None);
+        }
+        match ev_rx.try_recv() {
+            Ok(Event::BrowsingDataCleared {
+                origins,
+                cache,
+                error,
+            }) => {
+                assert_eq!(origins, 0);
+                assert!(cache);
+                assert_eq!(error, None);
             }
             other => panic!("expected BrowsingDataCleared, got {other:?}"),
         }

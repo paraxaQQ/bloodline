@@ -52,15 +52,15 @@ Tiers used below:
 
 ## recommendation
 
-Phased hybrid, with gates. Do not spend the next year chasing T2 on Blood.
+Decision (2026-12-29): bloodline is a human-facing desktop browser and keeps blood-browser as its engine for now. Shell parity ships first. Engine web-platform parity is pursued upstream first and, where a fix cannot wait or is not accepted upstream, in a maintained fork of blood-browser. No blank-slate engine rewrite.
 
-1. Gate 0 (1 week): confirm bloodline's primary user. If the answer is "a human desktop browser with T2 expectations", adopt option C or B. If the answer is "a demo shell for Blood's scraper", stop here and fund option A only for scraping features.
-2. Gate 1 (4 to 6 weeks): backend spike. Add a backend enum and trait or session boundary around `src/cdp.rs` so the shell can run against Blood or a native backend. Prove it with WebView2 (fastest spike) or CEF (if extensions are likely). Success: `tools/browse-check.mjs` matrix passes on the native backend and shell tabs, input, dialogs and downloads work.
-3. Gate 2 (up to 6 months): ship T1 on the native backend as the default for interactive browsing. Blood remains selectable for scrape/automation and non-Windows server use. Target: TLS audited, forms/IME, layout/JS fixes for the top 50 real sites, clear-data including HTTP cache, sandbox on by default.
-4. Gate 3 (6 to 18 months): T2 on the native backend, including media, IME, extension store support only if the product needs it. Decide Blood's long-term role: keep as separate automation engine (fund TLS audit, sandbox, layout/DOM grind), or freeze feature work and maintain.
-5. Kill criteria: if Gate 1 cannot isolate the backend within 6 person-weeks, drop the hybrid and ship single-backend Chromium over the existing shell. If Blood has no separate automation user by Gate 3, stop funding the Blood backend in bloodline.
+1. Shell parity (now): close the desktop-browser gaps owned by the Rust shell (clear data, input/focus, downloads/history/bookmarks/session, find, PDF, profile state, UI parity). Keep the engine behind the existing `Cmd` / `Event` boundary so the backend stays swappable.
+2. Engine parity upstream first: track releases (`v0.1.12` current; `main` carries unreleased input, storage and PDF fixes), file or link issues for shell-relevant gaps, and upgrade when a release lands. Verify each upgrade against `docs/specs/connection.md` workarounds and the parity matrix.
+3. Fork lane: when a fix is needed faster than upstream or upstream will not take it, maintain a fork of blood-browser cut from the latest release tag with minimal per-issue patches, rebased onto upstream releases. Build and verify it with `tools/browse-check.mjs`, `tools/m2-engine-check.mjs` and `tools/m0-probe.mjs`; keep the patch list and send upstream PRs where possible.
+4. Trust boundary: until the engine has an audited TLS stack and a sandbox, treat it as trusted-sites and fixtures only. `secure` in the omnibox is a transport label, not a safety claim. The shell boundary keeps a later backend swap cheap if security needs outgrow the fork.
+5. Gates: T1 is measured by the parity matrix and perf budgets on top real sites. Revisit replacing the engine only if upstream plus fork work repeatedly fails those gates; option B/C above remain fallbacks, not the current plan.
 
-Blood-specific work worth funding regardless of path: TLS audit, removing shell workarounds that are Blood CDP bugs (see `README.md` engine limits), Windows-native engine server (upstream issue #303) if Blood stays.
+Blood-specific work worth funding under this decision: TLS audit, sandbox/site isolation, forms and IME input, shell workaround bugs (see `README.md` engine limits), and a Windows-native engine server (upstream issue #303) if local WSL packaging stays a burden.
 
 ## consequences for the shell
 
@@ -115,7 +115,7 @@ Blood-specific work worth funding regardless of path: TLS audit, removing shell 
 
 ## open questions
 
-- Is bloodline a human-facing browser, a Blood automation front end, or both? Everything above depends on this.
+- Resolved: bloodline is a human-facing browser; blood-browser stays the engine while shell and upstream/fork parity follow the recommendation above.
 - Windows-only or cross-platform? WebView2 is attractive only if Windows-only.
 - Are Chrome extensions a product requirement, and from which store? This picks CEF/Chromium over WebView2.
 - Is a bundled 150 to 300 MB runtime acceptable, or must the browser stay small?

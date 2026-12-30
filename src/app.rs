@@ -2275,14 +2275,19 @@ impl App {
                     self.notice = Some((format!("pdf saved: {path}"), Instant::now()));
                     ctx.request_repaint_after(NOTICE_DURATION);
                 }
-                CdpEvent::BrowsingDataCleared { origins, error } => {
+                CdpEvent::BrowsingDataCleared {
+                    origins,
+                    cache,
+                    error,
+                } => {
                     if let Some(e) = error {
                         self.last_error = Some(format!("clear browsing data failed: {e}"));
                     } else {
-                        let text = if origins > 0 {
-                            "cookies and site data cleared"
-                        } else {
-                            "cookies cleared"
+                        let text = match (origins > 0, cache) {
+                            (true, true) => "cookies, cache and site data cleared",
+                            (true, false) => "cookies and site data cleared",
+                            (false, true) => "cookies and cache cleared",
+                            (false, false) => "cookies cleared",
                         };
                         self.notice = Some((text.to_string(), Instant::now()));
                         ctx.request_repaint_after(NOTICE_DURATION);
@@ -3169,7 +3174,7 @@ impl eframe::App for App {
                     ui.horizontal_wrapped(|ui| {
                         if ui
                             .add_enabled_ui(connected, |ui| {
-                                ui.small_button("clear cookies and site data")
+                                ui.small_button("clear cookies, cache and site data")
                             })
                             .inner
                             .clicked()
