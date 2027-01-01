@@ -3783,7 +3783,7 @@ mod tests {
             windows_drive_to_wsl(r"C:\Users\me\My File.txt").as_deref(),
             Some("/mnt/c/Users/me/My File.txt")
         );
-        assert_eq!(windows_drive_to_wsl("E:/dev/foo").as_deref(), Some("/mnt/e/dev/foo"));
+        assert_eq!(windows_drive_to_wsl("D:/work/foo").as_deref(), Some("/mnt/d/work/foo"));
         assert_eq!(windows_drive_to_wsl(r"C:\").as_deref(), Some("/mnt/c"));
         assert_eq!(windows_drive_to_wsl(r"\\server\share\x"), None);
         assert_eq!(

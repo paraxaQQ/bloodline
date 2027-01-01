@@ -2,7 +2,7 @@
 // usage: node tools/m2-engine-check.mjs [host:port] [engine-side download dir]
 
 const HOST_PORT = process.argv[2] || '127.0.0.1:9222';
-const DL_PATH = process.argv[3] || '/root/bloodline-probe/downloads';
+const DL_PATH = process.argv[3] || '/tmp/bloodline-probe/downloads';
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 class Cdp {
