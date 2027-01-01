@@ -4,7 +4,7 @@ a lightweight desktop browser shell in rust (egui) around [blood-browser](https:
 
 ## status
 
-**unmaintained.** i am not maintaining this project anymore and i am not working on it currently. this repository is published as a snapshot for reference. the design specs under `docs/specs/` cover planned browser extensions, media playback, parity work and a possible servo-based engine; none of those are implemented here.
+**unmaintained.** i am not working on it currently. this repository is published as a snapshot for reference. the design specs under `docs/specs/` cover planned browser extensions, media playback, parity work and a possible servo-based engine; none of those are implemented here.
 
 ## what works
 
